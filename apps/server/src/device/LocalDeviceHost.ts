@@ -1,10 +1,12 @@
 import { pruneLocalDeviceTools } from "./deviceToolMaintenance.ts";
-import { deviceToolInstallMessage } from "@t3tools/contracts";
-// The hub runs at origin root; T3 strips its prefix and the Device panel derives stream URLs from it.
 import {
+  DeviceBootError,
   type DeviceHostSummary,
+  DeviceHostUnavailableError,
+  DeviceOperationError,
   type DevicePlatform,
   type DevicePlatformAvailability,
+  deviceToolInstallMessage,
   LOCAL_DEVICE_HOST_ID,
   LOCAL_DEVICE_HOST_LABEL,
 } from "@t3tools/contracts";
@@ -41,6 +43,19 @@ import { releaseAgentDeviceSession } from "./AgentDeviceTarget.ts";
 import * as DeviceHost from "./DeviceHost.ts";
 import { makeDeviceHubOperations } from "./DeviceHubOperations.ts";
 import { deviceHubNodeArgs } from "./deviceHubNodeArgs.ts";
+import { ensureXsimAgentCli } from "./XsimAgentCli.ts";
+import {
+  type XsimAxNode,
+  type XsimRunner,
+  parseSimctlAxJson,
+  parseSimctlDevicesJson,
+  resolveXsimRunner,
+  resolveXsimServeSocket,
+  resolveXsimStateDir,
+  simctlInvocation,
+  xsimUnixRequest,
+} from "./XsimRuntime.ts";
+import { startXsimServeSimBridge, type XsimServeSimBridgeHandle } from "./XsimServeSimBridge.ts";
 import {
   agentDeviceStateDir,
   type DeviceToolPaths,
@@ -104,7 +119,10 @@ interface HubProcess {
 }
 
 interface RunningHost {
-  readonly hub: HubProcess;
+  readonly hub: HubProcess | null;
+  readonly xsimBridge: XsimServeSimBridgeHandle | null;
+  readonly xsimRunner: XsimRunner | null;
+  readonly xsimCliPath: string | null;
   readonly agentDevice: DeviceHost.AgentDeviceEndpoint | null;
   readonly helpers: DeviceHost.DeviceHostReady["helpers"];
 }
@@ -114,6 +132,11 @@ const platformReason = Effect.fn("LocalDeviceHost.platformReason")(function* (
 ): Effect.fn.Return<string | null, never, FileSystem.FileSystem | Path.Path> {
   const hostPlatform = yield* HostProcess.Platform;
   if (platform === "ios") {
+    if (hostPlatform === "linux") {
+      const xsimRunner = yield* resolveXsimRunner();
+      if (xsimRunner) return null;
+      return "iOS Simulators on Linux need xsim (install via xtoolbox or put xsim on PATH).";
+    }
     if (hostPlatform !== "darwin") return "iOS Simulators need macOS with Xcode.";
     if (!(yield* isCommandAvailable("xcrun"))) return "Xcode command line tools were not found.";
     return null;
@@ -275,6 +298,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const runner = yield* ProcessRunner.ProcessRunner;
   const httpClient = yield* HttpClient.HttpClient;
   const environment = yield* HostProcess.Environment;
+  const homeDirectory = yield* HostProcess.HomeDirectory;
+  const executablePath = yield* HostProcess.ExecutablePath;
   const workingDirectory = yield* HostProcess.WorkingDirectory;
   const hostPlatform = yield* HostProcess.Platform;
   // Resolved per use: the desktop shell snapshot can select another SDK after the host exists.
@@ -287,9 +312,16 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const currentHostEnvironment = currentSdk.pipe(
     Effect.map((sdk) => deviceHostEnvironment(environment, sdk.root, hostPlatform, path)),
   );
+  const resolveActiveXsimRunner = resolveXsimRunner().pipe(
+    Effect.provideService(HostProcess.Platform, hostPlatform),
+    Effect.provideService(HostProcess.Environment, environment),
+    Effect.provideService(ProcessRunner.ProcessRunner, runner),
+  );
+  const xsimStateDir = resolveXsimStateDir(environment, homeDirectory, path);
   const startLock = yield* Semaphore.make(1);
   const runningRef = yield* Ref.make<RunningHost | null>(null);
   const restartDelayRef = yield* Ref.make(0);
+  const iosDeviceIdsRef = yield* Ref.make<ReadonlySet<string>>(new Set());
   const hostId = LOCAL_DEVICE_HOST_ID;
 
   const platformAvailability = Effect.fn("LocalDeviceHost.platformAvailability")(function* (
@@ -298,6 +330,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const reason = yield* platformReason(platform).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
+      Effect.provideService(HostProcess.Environment, environment),
+      Effect.provideService(HostProcess.Platform, hostPlatform),
+      Effect.provideService(ProcessRunner.ProcessRunner, runner),
     );
     return reason === null ? { platform, available: true } : { platform, available: false, reason };
   });
@@ -318,7 +353,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     const daemon = running?.agentDevice
       ? yield* readDaemonFile().pipe(Effect.option)
       : Option.none();
-    const hubAlive = running
+    const hubAlive = running?.hub
       ? yield* running.hub.child.isRunning.pipe(Effect.orElseSucceed(() => false))
       : false;
     const agentAlive =
@@ -343,7 +378,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     };
   });
 
-  const stopHub = (hub: HubProcess | undefined) =>
+  const stopXsimBridge = (bridge: XsimServeSimBridgeHandle | null | undefined) =>
+    bridge ? Effect.promise(() => bridge.stop()).pipe(Effect.ignore) : Effect.void;
+
+  const stopHub = (hub: HubProcess | null | undefined) =>
     hub ? Scope.close(hub.scope, Exit.void).pipe(Effect.ignore) : Effect.void;
 
   const hubStatePath = () => path.join(agentDeviceStateDir(path, config.stateDir), "hub.json");
@@ -566,7 +604,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       function* (hub: HubProcess, hubTool: DeviceToolPaths) {
         yield* Effect.result(hub.child.exitCode);
         const running = yield* Ref.get(runningRef);
-        if (running?.hub.child.pid !== hub.child.pid) return;
+        if (running?.hub?.child.pid !== hub.child.pid) return;
         const uptime = (yield* Clock.currentTimeMillis) - hub.startedAtMillis;
         const delay = yield* Ref.modify(restartDelayRef, (current) => {
           if (uptime >= HUB_RESTART_STABLE_UPTIME_MS) return [0, 0];
@@ -581,7 +619,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         yield* startLock.withPermits(1)(
           Effect.gen(function* () {
             const current = yield* Ref.get(runningRef);
-            if (current?.hub.child.pid !== hub.child.pid) return;
+            if (current?.hub?.child.pid !== hub.child.pid) return;
             const replacement = yield* spawnHub(
               hubTool,
               hub.nodePath,
@@ -769,28 +807,169 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     Effect.ignore,
   );
 
+  const runSimctlWith = (
+    xsim: XsimRunner,
+    simctlArgs: ReadonlyArray<string>,
+    options?: {
+      readonly timeoutMs?: number;
+      readonly stdin?: string;
+      readonly maxOutputBytes?: number;
+    },
+  ) => {
+    const invocation = simctlInvocation(xsim, simctlArgs);
+    return currentSdk.pipe(
+      Effect.flatMap((sdk) =>
+        runner.run({
+          command: invocation.command,
+          args: invocation.args,
+          cwd: workingDirectory,
+          env: deviceHostEnvironment(environment, sdk.root, hostPlatform, path),
+          timeout: Duration.millis(options?.timeoutMs ?? 20_000),
+          timeoutBehavior: "timedOutResult",
+          ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
+          ...(options?.maxOutputBytes === undefined
+            ? {}
+            : { maxOutputBytes: options.maxOutputBytes }),
+        }),
+      ),
+      Effect.map((result) => ({
+        stdout: result.stdout,
+        stderr: result.stderr,
+        code: result.timedOut ? 124 : Number(result.code ?? 127),
+      })),
+      Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
+    );
+  };
+
+  const listXsimDevices = (xsim: XsimRunner) =>
+    runSimctlWith(xsim, ["list", "devices", "--json"], { timeoutMs: 20_000 }).pipe(
+      Effect.flatMap((result) =>
+        result.code === 0
+          ? parseSimctlDevicesJson(result.stdout).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new DeviceOperationError({
+                    operation: "list",
+                    reason: "invalid_payload",
+                    cause,
+                  }),
+              ),
+            )
+          : Effect.fail(
+              new DeviceOperationError({
+                operation: "list",
+                reason: "command_failed",
+                cause: new Error(
+                  result.stderr.trim() || result.stdout.trim() || "xsim list failed",
+                ),
+              }),
+            ),
+      ),
+      Effect.tap((devices) =>
+        Ref.set(iosDeviceIdsRef, new Set(devices.map((device) => device.id))),
+      ),
+    );
+
+  const fetchXsimAx = (xsim: XsimRunner, udid: string): Effect.Effect<ReadonlyArray<XsimAxNode>> =>
+    runSimctlWith(xsim, ["ax", udid, "--json"], { timeoutMs: 10_000 }).pipe(
+      Effect.flatMap((result) =>
+        result.code === 0
+          ? parseSimctlAxJson(result.stdout).pipe(
+              Effect.orElseSucceed(() => [] as ReadonlyArray<XsimAxNode>),
+            )
+          : Effect.succeed([] as ReadonlyArray<XsimAxNode>),
+      ),
+    );
+
+  const startXsimBridgeAndCli = Effect.fn("LocalDeviceHost.startXsimBridgeAndCli")(function* (
+    xsim: XsimRunner,
+  ) {
+    const cliPath = yield* ensureXsimAgentCli(config.stateDir).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+      Effect.mapError(
+        (cause) =>
+          new DeviceHost.DeviceHostError({
+            hostId,
+            step: "installing xsim agent CLI",
+            cause,
+          }),
+      ),
+    );
+    const services = yield* Effect.context<never>();
+    const runPromise = Effect.runPromiseWith(services);
+    const bridge = yield* Effect.tryPromise({
+      try: () =>
+        startXsimServeSimBridge({
+          listSimulators: () =>
+            runPromise(
+              listXsimDevices(xsim).pipe(
+                Effect.orElseSucceed(() => [] as ReadonlyArray<DeviceHost.HostDevice>),
+              ),
+            ),
+          resolveSocket: (udid) => runPromise(resolveXsimServeSocket(xsimStateDir, udid)),
+          runSimctl: (simctlArgs, timeoutMs) =>
+            runPromise(
+              runSimctlWith(xsim, simctlArgs, timeoutMs === undefined ? undefined : { timeoutMs }),
+            ),
+          fetchAx: (udid) => runPromise(fetchXsimAx(xsim, udid)),
+        }),
+      catch: (cause) =>
+        new DeviceHost.DeviceHostError({
+          hostId,
+          step: "starting the xsim serve-sim bridge",
+          cause,
+        }),
+    });
+    return { bridge, cliPath };
+  });
+
   const ensureHubReady = Effect.fn("LocalDeviceHost.ensureHubReady")(function* (
     onPhase: (phase: "installing" | "starting", detail?: string) => Effect.Effect<void>,
   ): Effect.fn.Return<RunningHost, DeviceHost.DeviceHostError | NodeRuntimeUnavailableError> {
     const running = yield* Ref.get(runningRef);
+    const xsim = hostPlatform === "linux" ? yield* resolveActiveXsimRunner : null;
+    const sdk = yield* currentSdk;
     let env: NodeJS.ProcessEnv | undefined;
     // A dead hub's record stays until a replacement is published: the agent
     // daemon outlives the hub, and close needs its endpoint if the restart fails.
     if (running) {
-      const alive = yield* running.hub.child.isRunning.pipe(Effect.orElseSucceed(() => false));
-      if (alive) {
-        const stamp = yield* emulatorStamp;
-        if (stamp === running.hub.emulatorStamp) return running;
-        // An updated emulator can change the camera overrides; replace the hub only if they did.
-        env = yield* currentHubEnvironment;
-        if (env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS === running.hub.emulatorExtraArgs) {
-          const next = { ...running, hub: { ...running.hub, emulatorStamp: stamp } };
-          yield* Ref.set(runningRef, next);
-          return next;
+      if (running.hub) {
+        const alive = yield* running.hub.child.isRunning.pipe(Effect.orElseSucceed(() => false));
+        if (alive) {
+          const stamp = yield* emulatorStamp;
+          if (stamp === running.hub.emulatorStamp) return running;
+          // An updated emulator can change the camera overrides; replace the hub only if they did.
+          env = yield* currentHubEnvironment;
+          if (env.EXPO_DEVICE_HUB_EMULATOR_EXTRA_ARGS === running.hub.emulatorExtraArgs) {
+            const next = { ...running, hub: { ...running.hub, emulatorStamp: stamp } };
+            yield* Ref.set(runningRef, next);
+            return next;
+          }
+          yield* stopHub(running.hub);
         }
-        yield* stopHub(running.hub);
+      } else if (running.xsimBridge && xsim && !sdk.root) {
+        return running;
+      } else {
+        yield* stopXsimBridge(running.xsimBridge);
       }
     }
+
+    if (xsim && !sdk.root) {
+      yield* onPhase("starting");
+      const { bridge, cliPath } = yield* startXsimBridgeAndCli(xsim);
+      const next: RunningHost = {
+        hub: null,
+        xsimBridge: bridge,
+        xsimRunner: xsim,
+        xsimCliPath: cliPath,
+        agentDevice: null,
+        helpers: { serveSimAxSettings: null, serveSimCli: null },
+      };
+      yield* Ref.set(runningRef, next);
+      return next;
+    }
+
     const nodePath = yield* resolveNodeExecutable(
       "Local device support",
       yield* currentHostEnvironment,
@@ -822,6 +1001,11 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     );
     yield* onPhase("starting");
     const hub = yield* spawnHub(hubTool, nodePath, env ?? (yield* currentHubEnvironment));
+    const xsimPair = xsim
+      ? running?.xsimBridge && running.xsimCliPath
+        ? { bridge: running.xsimBridge, cliPath: running.xsimCliPath }
+        : yield* startXsimBridgeAndCli(xsim).pipe(Effect.onError(() => stopHub(hub)))
+      : null;
     const next = yield* Effect.gen(function* () {
       yield* pruneLocalDeviceTools(config.baseDir, nodePath, "hub").pipe(
         Effect.provideService(Path.Path, path),
@@ -835,6 +1019,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       ]);
       const next: RunningHost = {
         hub,
+        xsimBridge: xsimPair?.bridge ?? null,
+        xsimRunner: xsim,
+        xsimCliPath: xsimPair?.cliPath ?? null,
         agentDevice: running?.agentDevice ?? null,
         helpers: {
           serveSimAxSettings: axExists ? candidate.serveSimAxSettings : null,
@@ -843,7 +1030,19 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       };
       yield* Ref.set(runningRef, next);
       return next;
-    }).pipe(Effect.onError(() => stopHub(hub)));
+    }).pipe(
+      Effect.onError(() =>
+        Effect.all(
+          [
+            stopHub(hub),
+            running?.xsimBridge === xsimPair?.bridge
+              ? Effect.void
+              : stopXsimBridge(xsimPair?.bridge),
+          ],
+          { concurrency: "unbounded", discard: true },
+        ),
+      ),
+    );
     yield* Ref.set(restartDelayRef, 0);
     yield* Effect.forkDetach(superviseHub(hub, hubTool));
     return next;
@@ -865,6 +1064,9 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         DeviceHost.DeviceHostAgentReady
       > {
         const running = yield* ensureHubReady(onPhase);
+        if (!running.hub) {
+          return { ...toReady(running), agentDevice: null };
+        }
         if (running.agentDevice) {
           const agentDevice = yield* startAgentDeviceDaemon(
             running.agentDevice,
@@ -925,8 +1127,21 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     };
   };
 
-  const run: DeviceHost.DeviceHostReady["run"] = (command, args, options) =>
-    currentSdk.pipe(
+  const run: DeviceHost.DeviceHostReady["run"] = (command, args, options) => {
+    if (hostPlatform === "linux" && command === "xcrun" && args[0] === "simctl") {
+      return resolveActiveXsimRunner.pipe(
+        Effect.flatMap((xsim) =>
+          xsim
+            ? runSimctlWith(xsim, args.slice(1), options)
+            : Effect.succeed({
+                stdout: "",
+                stderr: "iOS Simulators on Linux need xsim.",
+                code: 127,
+              }),
+        ),
+      );
+    }
+    return currentSdk.pipe(
       Effect.flatMap((sdk) =>
         runner.run({
           command:
@@ -955,29 +1170,271 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       })),
       Effect.catch((cause) => Effect.succeed({ stdout: "", stderr: String(cause), code: 127 })),
     );
+  };
 
-  const toReady = (running: RunningHost): DeviceHost.DeviceHostReady => ({
-    hub: {
-      origin: running.hub.origin,
-      token: running.hub.token,
-    } satisfies DeviceHost.DeviceHubEndpoint,
-    devices: makeDeviceHubOperations({
+  const makeXsimDeviceOperations = (
+    xsim: XsimRunner,
+    bridge: XsimServeSimBridgeHandle,
+    cliPath: string,
+  ): DeviceHost.DeviceOperations => ({
+    list: listXsimDevices(xsim).pipe(Effect.map((devices) => ({ devices, detail: undefined }))),
+    boot: Effect.fn("LocalDeviceHost.xsimBoot")(function* (device) {
+      const sock = yield* resolveXsimServeSocket(xsimStateDir, device.id);
+      if (sock) return device.id;
+      const result = yield* runSimctlWith(xsim, ["boot", device.id], { timeoutMs: 120_000 });
+      if (result.code !== 0) {
+        return yield* new DeviceBootError({
+          hostId,
+          deviceId: device.id,
+          reason: result.code === 124 ? "timeout" : "launch_failed",
+          diagnostics: (
+            result.stderr.trim() ||
+            result.stdout.trim() ||
+            `simctl boot exited ${result.code}`
+          ).slice(0, 2_000),
+          cause: result,
+        });
+      }
+      return device.id;
+    }),
+    attach: Effect.fn("LocalDeviceHost.xsimAttach")(function* (device) {
+      const sock = yield* resolveXsimServeSocket(xsimStateDir, device.id);
+      if (sock) return;
+      const result = yield* runSimctlWith(xsim, ["boot", device.id], { timeoutMs: 120_000 });
+      if (result.code !== 0) {
+        return yield* new DeviceOperationError({
+          operation: "attach",
+          reason: "command_failed",
+          cause: new Error(result.stderr.trim() || result.stdout.trim() || "xsim attach failed"),
+        });
+      }
+    }),
+    shutdown: (device) =>
+      runSimctlWith(xsim, ["shutdown", device.id], { timeoutMs: 30_000 }).pipe(
+        Effect.flatMap((result) =>
+          result.code === 0
+            ? Effect.void
+            : Effect.fail(
+                new DeviceOperationError({
+                  operation: "shutdown",
+                  reason: "command_failed",
+                  cause: new Error(
+                    result.stderr.trim() || result.stdout.trim() || "xsim shutdown failed",
+                  ),
+                }),
+              ),
+        ),
+      ),
+    screenshot: Effect.fn("LocalDeviceHost.xsimScreenshot")(function* (device) {
+      const sock = yield* resolveXsimServeSocket(xsimStateDir, device.id);
+      if (sock) {
+        const direct = yield* Effect.tryPromise({
+          try: () => xsimUnixRequest(sock, { path: "/screenshot.png" }),
+          catch: (cause) =>
+            new DeviceOperationError({ operation: "screenshot", reason: "request_failed", cause }),
+        }).pipe(Effect.option);
+        if (Option.isSome(direct) && direct.value.status === 200) {
+          return new Uint8Array(direct.value.body);
+        }
+      }
+      const tempFile = yield* fs
+        .makeTempFile({ prefix: "pearcode-xsim-shot-", suffix: ".png" })
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new DeviceOperationError({
+                operation: "screenshot",
+                reason: "command_failed",
+                cause,
+              }),
+          ),
+        );
+      return yield* Effect.gen(function* () {
+        const result = yield* runSimctlWith(
+          xsim,
+          ["io", device.id, "screenshot", "--type=png", tempFile],
+          { timeoutMs: 20_000 },
+        );
+        if (result.code !== 0) {
+          return yield* new DeviceOperationError({
+            operation: "screenshot",
+            reason: "command_failed",
+            cause: new Error(
+              result.stderr.trim() || result.stdout.trim() || "xsim screenshot failed",
+            ),
+          });
+        }
+        return yield* fs.readFile(tempFile).pipe(
+          Effect.mapError(
+            (cause) =>
+              new DeviceOperationError({
+                operation: "screenshot",
+                reason: "command_failed",
+                cause,
+              }),
+          ),
+        );
+      }).pipe(Effect.ensuring(fs.remove(tempFile, { force: true }).pipe(Effect.ignore)));
+    }),
+    agentEndpoint: (deviceId) =>
+      Effect.succeed({
+        baseUrl: bridge.origin,
+        token: bridge.token,
+        agentDeviceId: deviceId,
+        entryPath: cliPath,
+      }),
+  });
+
+  const isKnownIosDevice = Effect.fn("LocalDeviceHost.isKnownIosDevice")(function* (
+    xsim: XsimRunner,
+    deviceId: string,
+  ) {
+    const cached = yield* Ref.get(iosDeviceIdsRef);
+    if (cached.has(deviceId)) return true;
+    const listed = yield* listXsimDevices(xsim).pipe(Effect.orElseSucceed(() => []));
+    return listed.some((device) => device.id === deviceId);
+  });
+
+  const toReady = (running: RunningHost): DeviceHost.DeviceHostReady => {
+    if (!running.hub && running.xsimBridge && running.xsimRunner && running.xsimCliPath) {
+      const bridge = running.xsimBridge;
+      return {
+        hub: {
+          origin: bridge.origin,
+          token: bridge.token,
+        } satisfies DeviceHost.DeviceHubEndpoint,
+        devices: makeXsimDeviceOperations(running.xsimRunner, bridge, running.xsimCliPath),
+        nodePath: executablePath,
+        run,
+        helpers: running.helpers,
+        releaseAgentSession: (session) =>
+          releaseAgentDeviceSession(httpClient, { baseUrl: bridge.origin, token: bridge.token })(
+            session,
+          ),
+      };
+    }
+
+    const hub = running.hub!;
+    const hubOps = makeDeviceHubOperations({
       hostId,
-      origin: running.hub.origin,
-      token: running.hub.token,
+      origin: hub.origin,
+      token: hub.token,
       http: httpClient,
       run,
       platformAvailable: (platform) =>
         platformAvailability(platform).pipe(Effect.map((availability) => availability.available)),
       avdsAvailable: currentSdk.pipe(Effect.map((sdk) => sdk.emulator)),
-    }),
-    nodePath: running.hub.nodePath,
-    run,
-    helpers: running.helpers,
-    ...(running.agentDevice
-      ? { releaseAgentSession: releaseAgentDeviceSession(httpClient, running.agentDevice) }
-      : {}),
-  });
+    });
+
+    if (running.xsimBridge && running.xsimRunner && running.xsimCliPath) {
+      const bridge = running.xsimBridge;
+      const xsimRunner = running.xsimRunner;
+      const cliPath = running.xsimCliPath;
+      const xsimOps = makeXsimDeviceOperations(xsimRunner, bridge, cliPath);
+      const releaseXsim = releaseAgentDeviceSession(httpClient, {
+        baseUrl: bridge.origin,
+        token: bridge.token,
+      });
+      const releaseAndroid = running.agentDevice
+        ? releaseAgentDeviceSession(httpClient, running.agentDevice)
+        : undefined;
+      return {
+        hub: { origin: hub.origin, token: hub.token },
+        upstream: (hubPath, search) => {
+          const qs = search.size > 0 ? `?${search.toString()}` : "";
+          if (hubPath.startsWith("/vendor/serve-sim/")) {
+            return Effect.succeed({
+              url: `${bridge.origin}${hubPath}${qs}`,
+              headers: { authorization: `Bearer ${bridge.token}` },
+              protocols: [],
+            });
+          }
+          return Effect.succeed({
+            url: `${hub.origin}${hubPath}${qs}`,
+            headers: { authorization: `Bearer ${hub.token}` },
+            protocols: [],
+          });
+        },
+        devices: {
+          list: Effect.all([xsimOps.list, hubOps.list], { concurrency: 2 }).pipe(
+            Effect.map(([iosList, androidList]) => ({
+              devices: [
+                ...iosList.devices,
+                ...androidList.devices.filter((device) => device.platform !== "ios"),
+              ],
+              detail: [iosList.detail, androidList.detail].filter(Boolean).join(" ") || undefined,
+              ...(androidList.androidDiscoveryIncomplete !== undefined
+                ? { androidDiscoveryIncomplete: androidList.androidDiscoveryIncomplete }
+                : {}),
+              ...(androidList.incompletePlatforms !== undefined
+                ? { incompletePlatforms: androidList.incompletePlatforms }
+                : {}),
+            })),
+          ),
+          boot: (device, context) =>
+            device.platform === "ios"
+              ? xsimOps.boot(device, context)
+              : hubOps.boot(device, context),
+          attach: (device) =>
+            device.platform === "ios" ? xsimOps.attach(device) : hubOps.attach(device),
+          shutdown: (device) =>
+            device.platform === "ios" ? xsimOps.shutdown(device) : hubOps.shutdown(device),
+          screenshot: (device) =>
+            device.platform === "ios" ? xsimOps.screenshot(device) : hubOps.screenshot(device),
+          agentEndpoint: Effect.fn("LocalDeviceHost.dualAgentEndpoint")(function* (deviceId) {
+            if (yield* isKnownIosDevice(xsimRunner, deviceId)) {
+              return {
+                baseUrl: bridge.origin,
+                token: bridge.token,
+                agentDeviceId: deviceId,
+                entryPath: cliPath,
+              };
+            }
+            if (!running.agentDevice) {
+              return yield* new DeviceHostUnavailableError({
+                hostId,
+                hostLabel: LOCAL_DEVICE_HOST_LABEL,
+                reason: "This host has no agent-device daemon.",
+              });
+            }
+            return {
+              baseUrl: running.agentDevice.baseUrl,
+              token: running.agentDevice.token,
+              agentDeviceId: deviceId,
+              entryPath: running.agentDevice.entryPath,
+            };
+          }),
+        },
+        nodePath: hub.nodePath,
+        run,
+        helpers: running.helpers,
+        releaseAgentSession: Effect.fn("LocalDeviceHost.dualReleaseAgentSession")(
+          function* (session, deviceId) {
+            if (yield* isKnownIosDevice(xsimRunner, deviceId)) {
+              return yield* releaseXsim(session);
+            }
+            if (releaseAndroid) {
+              return yield* releaseAndroid(session);
+            }
+          },
+        ),
+      };
+    }
+
+    return {
+      hub: {
+        origin: hub.origin,
+        token: hub.token,
+      } satisfies DeviceHost.DeviceHubEndpoint,
+      devices: hubOps,
+      nodePath: hub.nodePath,
+      run,
+      helpers: running.helpers,
+      ...(running.agentDevice
+        ? { releaseAgentSession: releaseAgentDeviceSession(httpClient, running.agentDevice) }
+        : {}),
+    };
+  };
 
   const current: DeviceHost.DeviceHost["Service"]["current"] = Ref.get(runningRef).pipe(
     Effect.map((running) => (running ? toReady(running) : null)),
@@ -1001,6 +1458,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
           stopHub(running?.hub).pipe(
             Effect.andThen(fs.remove(hubStatePath(), { force: true }).pipe(Effect.ignore)),
           ),
+          stopXsimBridge(running?.xsimBridge),
           stopAgentDeviceDaemon,
         ],
         { concurrency: "unbounded", discard: true },

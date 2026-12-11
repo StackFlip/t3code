@@ -2204,3 +2204,103 @@ describe("Android boot and stream readiness", () => {
     }),
   );
 });
+
+describe("custom host agent entryPath forwarding", () => {
+  it.effect(
+    "propagates devices.agentEndpoint().entryPath through agentTarget to agentLauncher",
+    () =>
+      Effect.gen(function* () {
+        const deviceId = DeviceId.make("XSIM-CUSTOM-ENTRY");
+        const receivedBinds: Array<{
+          readonly session: string;
+          readonly targetArgs: ReadonlyArray<string>;
+          readonly entryPath?: string | undefined;
+        }> = [];
+        const customEntry = "/tmp/xsim-agent-cli.mjs";
+        const customDevice = {
+          id: deviceId,
+          platform: "ios" as const,
+          name: "iPhone 16 Pro",
+          version: "iOS 18.5",
+          booted: true,
+          physical: false,
+        };
+        const ready: DeviceHost.DeviceHostReady = {
+          nodePath: process.execPath,
+          hub: { origin: "http://127.0.0.1:41234" },
+          devices: {
+            list: Effect.succeed({ devices: [customDevice], detail: undefined }),
+            boot: () => Effect.succeed(deviceId),
+            attach: () => Effect.void,
+            shutdown: () => Effect.void,
+            screenshot: () => Effect.succeed(new Uint8Array([1, 2, 3])),
+            agentEndpoint: (id) =>
+              Effect.succeed({
+                baseUrl: "http://127.0.0.1:41234",
+                token: "xsim-token",
+                agentDeviceId: id,
+                entryPath: customEntry,
+              }),
+          },
+          helpers: { serveSimAxSettings: null, serveSimCli: null },
+          run: () => Effect.succeed({ code: 0, stdout: "", stderr: "" }),
+        };
+        const host: DeviceHost.DeviceHost["Service"] = {
+          id: LOCAL_DEVICE_HOST_ID,
+          label: "This machine",
+          summary: Effect.succeed({
+            id: LOCAL_DEVICE_HOST_ID,
+            kind: "local",
+            label: "Simulator host",
+            platforms: [{ platform: "ios", available: true }],
+            hubInstalled: true,
+            agentDeviceInstalled: true,
+          }),
+          platformAvailability: (platform) => Effect.succeed({ platform, available: true }),
+          ensureReady: () => Effect.succeed(ready),
+          ensureAgentReady: () => Effect.succeed({ ...ready, agentDevice: null }),
+          current: Effect.succeed(ready),
+          stopAgent: Effect.void,
+          stop: Effect.void,
+        };
+        const service = yield* DeviceService.makeWithHosts(
+          new Map([[host.id, host]]),
+          undefined,
+          () => Effect.succeed("/tmp/host-config.json"),
+          undefined,
+          {
+            bind: (input) =>
+              Effect.sync(() => {
+                receivedBinds.push(input);
+                return `/tmp/${input.session}/agent-device`;
+              }),
+            prune: () => Effect.void,
+          },
+        );
+        const threadId = ThreadId.make("thread-xsim-entry");
+        yield* service.open({ threadId, hostId: LOCAL_DEVICE_HOST_ID, deviceId, platform: "ios" });
+        const target = yield* service.agentTarget({
+          threadId,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId,
+        });
+        expect(target.entryPath).toBe(customEntry);
+        const launcher = yield* service.agentLauncher({
+          threadId,
+          hostId: LOCAL_DEVICE_HOST_ID,
+          deviceId,
+          targetArgs: [],
+          entryPath: target.entryPath,
+        });
+        expect(Option.isSome(launcher)).toBe(true);
+        expect(receivedBinds[0]?.entryPath).toBe(customEntry);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettings.layerTest({ enableDeviceSupport: true, enableAgentDeviceAccess: true }),
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+});

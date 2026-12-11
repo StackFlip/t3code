@@ -1,5 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Exercises live Unix sockets and temp executables.
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
+
+import { DeviceId } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
-import * as NodePath from "@effect/platform-node/NodePath";
+import * as PlatformNodePath from "@effect/platform-node/NodePath";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -344,7 +350,9 @@ const diagnose = (
         exists: (file) => Effect.succeed(files.includes(file)),
       }),
     ),
-    Effect.provide(platform === "win32" ? NodePath.layerWin32 : NodePath.layerPosix),
+    Effect.provide(
+      platform === "win32" ? PlatformNodePath.layerWin32 : PlatformNodePath.layerPosix,
+    ),
   );
 
 describe("device host environment", () => {
@@ -361,7 +369,7 @@ describe("device host environment", () => {
       expect(env.PATH).toBe(
         "C:\\Windows\\System32\\WindowsPowerShell\\v1.0;C:\\shim;C:\\Windows\\System32",
       );
-    }).pipe(Effect.provide(NodePath.layerWin32)),
+    }).pipe(Effect.provide(PlatformNodePath.layerWin32)),
   );
 });
 
@@ -524,6 +532,128 @@ it.effect(
         .pipe(Effect.flip, Effect.provideService(HostProcess.IsExecutable, true));
       expect(error.message).toContain("Local device support requires Node.js");
       expect(error.message).toContain("Install Node.js");
+      yield* host.stop;
+      expect(yield* fs.exists(`${baseDir}/tools`)).toBe(false);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "runs Linux xsim iOS simulators via XsimServeSimBridge without downloading device hub or agent-device",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-local-xsim-" });
+      const xsimStateDir = NodePath.join(baseDir, "xsim-state");
+      const udid = "XSIM-LOCAL-001";
+      const sockDir = NodePath.join(xsimStateDir, "devices", udid, "session");
+      NodeFS.mkdirSync(sockDir, { recursive: true });
+      const sockPath = NodePath.join(sockDir, "serve.sock");
+      const xsimBin = NodePath.join(baseDir, "xsim");
+      NodeFS.writeFileSync(xsimBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      const fakePng = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 1]);
+
+      const sockServer = NodeHttp.createServer((req, res) => {
+        if (req.url === "/health") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, width: 390, height: 844 }));
+          return;
+        }
+        if (req.url === "/screenshot.png") {
+          res.writeHead(200, { "content-type": "image/png" });
+          res.end(fakePng);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              sockServer.listen(sockPath, () => resolve());
+            }),
+        ),
+        () =>
+          Effect.promise(() => new Promise<void>((resolve) => sockServer.close(() => resolve()))),
+      );
+
+      const runnerCalls: Array<ProcessRunner.ProcessRunInput> = [];
+      const host = yield* LocalDeviceHost.make().pipe(
+        Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
+        Effect.provideService(HostProcess.Environment, {
+          HOME: baseDir,
+          PATH: NodePath.dirname(process.execPath),
+          XSIM_BIN: xsimBin,
+          XSIM_STATE_DIR: xsimStateDir,
+        }),
+        Effect.provideService(HostProcess.HomeDirectory, baseDir),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.die(new Error("xsim-only Linux mode must not spawn expo-device-hub")),
+          ),
+        ),
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: (input) => {
+            runnerCalls.push(input);
+            if (input.command === xsimBin && input.args.includes("list")) {
+              return Effect.succeed(
+                processOutput(
+                  0,
+                  JSON.stringify({
+                    devices: {
+                      "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
+                        { udid, name: "iPhone 16 Pro", state: "Booted", isAvailable: true },
+                      ],
+                    },
+                  }),
+                ),
+              );
+            }
+            return Effect.succeed(processOutput(0, '{"ok":true}'));
+          },
+        }),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die(new Error("xsim-only Linux mode must not hit network"))),
+        ),
+      );
+
+      expect(yield* host.platformAvailability("ios")).toEqual({
+        platform: "ios",
+        available: true,
+      });
+
+      const agentReady = yield* host.ensureAgentReady(() => Effect.void);
+      expect(agentReady.agentDevice).toBeNull();
+      const listed = yield* agentReady.devices.list;
+      expect(listed.devices).toEqual([
+        {
+          id: DeviceId.make(udid),
+          platform: "ios",
+          name: "iPhone 16 Pro",
+          version: "iOS 18.5",
+          booted: true,
+          physical: false,
+        },
+      ]);
+
+      const shot = yield* agentReady.devices.screenshot(listed.devices[0]!);
+      expect(Buffer.from(shot)).toEqual(fakePng);
+
+      const endpoint = yield* agentReady.devices.agentEndpoint!(udid);
+      expect(endpoint.entryPath).toContain("xsim-agent-cli.mjs");
+
+      const appearance = yield* agentReady.run("xcrun", ["simctl", "appearance", udid, "dark"]);
+      expect(appearance.code).toBe(0);
+      expect(
+        runnerCalls.some(
+          (call) =>
+            call.command === xsimBin && call.args.join(" ") === `simctl appearance ${udid} dark`,
+        ),
+      ).toBe(true);
+
       yield* host.stop;
       expect(yield* fs.exists(`${baseDir}/tools`)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

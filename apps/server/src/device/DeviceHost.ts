@@ -95,6 +95,8 @@ export interface AgentDeviceBinding extends AgentDaemonEndpoint {
   readonly stateDir?: string;
   /** agent-device accepts installs into the session only from the directory that opened it. */
   readonly installDirectory?: string;
+  /** Custom CLI entry script when a host provides its own automation CLI instead of agent-device. */
+  readonly entryPath?: string | undefined;
 }
 
 /** Where the proxy sends a device hub request, for hosts that serve several upstreams. */

@@ -47,6 +47,7 @@ function agentDeviceQuickStart(
   host:
     | { readonly kind: "eas" }
     | { readonly kind: "simlock"; readonly installDirectory?: string }
+    | { readonly kind: "xsim" }
     | undefined,
   platform: NodeJS.Platform,
 ): string {
@@ -67,9 +68,11 @@ function agentDeviceQuickStart(
           .join(" ")
       : host?.kind === "eas"
         ? "This is an Expo Simulators session in the cloud. It bills the Expo account per minute until it stops, so call device_close with shutdown: true when you are done. It starts with no apps installed: install-from-source <url> installs a build from a URL (iOS needs a .tar.gz containing a .app), and install uploads one from this machine."
-        : device.platform === "ios"
-          ? "First use builds an XCTest runner and can take a couple of minutes; later commands are fast."
-          : "The Android snapshot helper installs itself on first use.";
+        : host?.kind === "xsim"
+          ? "Runs directly against Linux xsim-serve (snapshot refs, touch/key input, orientation, and screenshots start immediately without Xcode or XCTest runner builds)."
+          : device.platform === "ios"
+            ? "First use builds an XCTest runner and can take a couple of minutes; later commands are fast."
+            : "The Android snapshot helper installs itself on first use.";
   return [
     `The user is watching ${device.name} (${device.version}) in the Device panel.`,
     target === ""
@@ -381,7 +384,11 @@ const handlers = {
           : agentDeviceTargetArgs({ ...device, id: agent.agentDeviceId })),
         ...agent.args,
       ];
-      const launcher = yield* devices.agentLauncher({ ...opened, targetArgs });
+      const launcher = yield* devices.agentLauncher({
+        ...opened,
+        targetArgs,
+        ...(agent.entryPath === undefined ? {} : { entryPath: agent.entryPath }),
+      });
       if (Option.isNone(launcher)) {
         return yield* new DeviceToolUnavailableError({
           reason:
@@ -411,7 +418,9 @@ const handlers = {
                 }
               : hostKind === "eas"
                 ? { kind: "eas" }
-                : undefined,
+                : agent.entryPath !== undefined
+                  ? { kind: "xsim" }
+                  : undefined,
             yield* HostProcess.Platform,
           ),
         ].join("\n"),

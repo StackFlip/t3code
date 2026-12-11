@@ -1,4 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off -- Exercises live Unix sockets and real bound agent-device CLI subprocesses.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeHttp from "node:http";
+import * as NodePath from "node:path";
+
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   DeviceHostUnavailableError,
@@ -10,13 +17,19 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NetService from "@t3tools/shared/Net";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Effect from "effect/Effect";
+import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import * as DeviceService from "../device/DeviceService.ts";
+import * as LocalDeviceHost from "../device/LocalDeviceHost.ts";
+import * as ProcessRunner from "../processRunner.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -649,3 +662,219 @@ describe("device targeting across hosts", () => {
     ),
   );
 });
+
+it.effect(
+  "completes full Linux xsim MCP flow: list, open, bound CLI control, screenshot, and close",
+  () =>
+    Effect.gen(function* () {
+      const baseDir = NodeFS.mkdtempSync(NodePath.join("/tmp", "t3-mcp-xsim-e2e-"));
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeFS.rmSync(baseDir, { recursive: true, force: true })),
+      );
+      const xsimStateDir = NodePath.join(baseDir, "xsim-state");
+      const udid = "XSIM-MCP-E2E-1";
+      const sockDir = NodePath.join(xsimStateDir, "devices", udid, "session");
+      NodeFS.mkdirSync(sockDir, { recursive: true });
+      const sockPath = NodePath.join(sockDir, "serve.sock");
+      const xsimBin = NodePath.join(baseDir, "xsim");
+      NodeFS.writeFileSync(xsimBin, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+      const validPng = Buffer.from([
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 4, 0xb6, 0, 0,
+        10, 0x3e, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+        0x82,
+      ]);
+      const inputPackets: Array<Buffer> = [];
+      const launchedBundleIds: Array<string> = [];
+
+      const sockServer = NodeHttp.createServer((req, res) => {
+        const chunks: Array<Buffer> = [];
+        req.on("data", (chunk: Buffer) => chunks.push(chunk));
+        req.on("end", () => {
+          const body = Buffer.concat(chunks);
+          if (req.url === "/health") {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ ok: true, width: 390, height: 844, orientation: "portrait" }));
+            return;
+          }
+          if (req.url === "/screenshot.png") {
+            res.writeHead(200, { "content-type": "image/png" });
+            res.end(validPng);
+            return;
+          }
+          if (req.url === "/input") {
+            inputPackets.push(body);
+            res.writeHead(200);
+            res.end("ok");
+            return;
+          }
+          res.writeHead(404);
+          res.end();
+        });
+      });
+
+      yield* Effect.acquireRelease(
+        Effect.promise(
+          () =>
+            new Promise<void>((resolve) => {
+              sockServer.listen(sockPath, () => resolve());
+            }),
+        ),
+        () =>
+          Effect.promise(() => new Promise<void>((resolve) => sockServer.close(() => resolve()))),
+      );
+
+      const makeOutput = (stdout: string) => ({
+        code: ChildProcessSpawner.ExitCode(0),
+        stdout,
+        stderr: "",
+        timedOut: false,
+        stdoutTruncated: false,
+        stderrTruncated: false,
+        stdoutInvalidUtf8: false,
+        stderrInvalidUtf8: false,
+      });
+
+      const localEnvLayer = Layer.mergeAll(
+        ServerConfig.layerTest(baseDir, baseDir),
+        NetService.layer,
+        ServerSettings.layerTest({ enableDeviceSupport: true, enableAgentDeviceAccess: true }),
+        Layer.succeed(HostProcess.Environment, {
+          HOME: baseDir,
+          PATH: NodePath.dirname(process.execPath),
+          XSIM_BIN: xsimBin,
+          XSIM_STATE_DIR: xsimStateDir,
+        }),
+        Layer.succeed(HostProcess.HomeDirectory, baseDir),
+        Layer.succeed(HostProcess.Platform, "linux"),
+        Layer.succeed(ProcessRunner.ProcessRunner, {
+          run: (input) => {
+            if (input.command === xsimBin && input.args.includes("list")) {
+              return Effect.succeed(
+                makeOutput(
+                  JSON.stringify({
+                    devices: {
+                      "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
+                        { udid, name: "iPhone 16 Pro", state: "Booted", isAvailable: true },
+                      ],
+                    },
+                  }),
+                ),
+              );
+            }
+            if (input.command === xsimBin && input.args.includes("listapps")) {
+              return Effect.succeed(makeOutput("com.example.Demo\n"));
+            }
+            if (input.command === xsimBin && input.args.includes("launch")) {
+              launchedBundleIds.push(input.args[input.args.length - 1] ?? "");
+              return Effect.succeed(makeOutput("Launched com.example.Demo"));
+            }
+            if (input.command === xsimBin && input.args.includes("ax")) {
+              return Effect.succeed(
+                makeOutput(
+                  JSON.stringify([
+                    {
+                      type: "Button",
+                      frame: { x: 100, y: 200, width: 120, height: 44 },
+                      AXLabel: "Continue",
+                      AXUniqueId: "continue-btn",
+                    },
+                    {
+                      type: "TextField",
+                      frame: { x: 20, y: 120, width: 350, height: 40 },
+                      AXLabel: "Name",
+                      AXUniqueId: "name-field",
+                    },
+                  ]),
+                ),
+              );
+            }
+            return Effect.succeed(makeOutput(""));
+          },
+        }),
+        FetchHttpClient.layer,
+      );
+
+      const realDeviceServiceLayer = DeviceService.layer.pipe(
+        Layer.provideMerge(LocalDeviceHost.layer),
+        Layer.provide(localEnvLayer),
+        Layer.provide(NodeCrypto.layer),
+        Layer.provide(NodeServices.layer),
+      );
+      const fullMcpLayer = McpHttpServer.layerDeviceToolkit.pipe(
+        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+        Layer.provideMerge(McpToolAccessTestkit.liveThreadsLayer),
+        Layer.provideMerge(realDeviceServiceLayer),
+        Layer.provide(layerProjectsMock),
+        Layer.provide(localEnvLayer),
+        Layer.provide(NodeServices.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const server = yield* McpServer.McpServer;
+        const callWith = (capabilities: ReadonlyArray<McpInvocationContext.McpCapability>) =>
+          Effect.provideService(
+            McpInvocationContext.McpInvocationContext,
+            invocation(capabilities),
+          );
+
+        const listed = yield* server
+          .callTool({ name: "device_list", arguments: {} })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(listed.isError).toBe(false);
+        expect(JSON.stringify(listed.structuredContent)).toContain(udid);
+
+        const opened = yield* server
+          .callTool({ name: "device_open", arguments: { deviceId: udid } })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(opened.isError).toBe(false);
+        const command = (opened.structuredContent as { agentDevice: { command: string } })
+          .agentDevice.command;
+        expect(NodeFS.existsSync(command)).toBe(true);
+
+        const runBound = (args: ReadonlyArray<string>) =>
+          Effect.promise(
+            () =>
+              new Promise<string>((resolve, reject) => {
+                NodeChildProcess.execFile(
+                  command,
+                  [...args],
+                  { encoding: "utf8" },
+                  (error, stdout, stderr) => {
+                    if (error) reject(new Error(`${error.message}\n${stderr}`));
+                    else resolve(stdout);
+                  },
+                );
+              }),
+          );
+
+        expect(yield* runBound(["apps"])).toContain("com.example.Demo");
+        yield* runBound(["open", "com.example.Demo"]);
+        expect(launchedBundleIds).toEqual(["com.example.Demo"]);
+        const snap = yield* runBound(["snapshot", "-i"]);
+        expect(snap).toContain("@e1 [Button]");
+        expect(snap).toContain("@e2 [TextField]");
+        yield* runBound(["press", "@e1"]);
+        yield* runBound(["fill", "@e2", "hello"]);
+        yield* runBound(["home"]);
+
+        const shotOut = NodePath.join(baseDir, "cli-shot.png");
+        yield* runBound(["screenshot", shotOut]);
+        expect(NodeFS.readFileSync(shotOut)).toEqual(validPng);
+
+        expect(inputPackets.some((pkt) => pkt[0] === 1)).toBe(true);
+        expect(inputPackets.some((pkt) => pkt[0] === 5)).toBe(true);
+        expect(inputPackets.some((pkt) => pkt[0] === 4)).toBe(true);
+
+        const screen = yield* server
+          .callTool({ name: "device_screenshot", arguments: { deviceId: udid } })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(screen.isError).toBe(false);
+
+        const closed = yield* server
+          .callTool({ name: "device_close", arguments: { deviceId: udid } })
+          .pipe(callWith(["device"]), Effect.provideService(McpSchema.McpServerClient, client));
+        expect(closed.isError).toBe(false);
+      }).pipe(Effect.provide(fullMcpLayer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

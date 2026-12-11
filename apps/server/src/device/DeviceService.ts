@@ -216,6 +216,7 @@ export class DeviceService extends Context.Service<
         readonly session: string;
         readonly args: ReadonlyArray<string>;
         readonly installDirectory?: string | undefined;
+        readonly entryPath?: string | undefined;
       },
       DeviceError
     >;
@@ -228,6 +229,7 @@ export class DeviceService extends Context.Service<
       readonly hostId: DeviceHostId;
       readonly deviceId: DeviceId;
       readonly targetArgs: ReadonlyArray<string>;
+      readonly entryPath?: string | undefined;
     }) => Effect.Effect<Option.Option<string>, DeviceError>;
     readonly state: Effect.Effect<DeviceServiceState>;
     readonly subscribe: Effect.Effect<PubSub.Subscription<DeviceServiceState>, never, Scope.Scope>;
@@ -320,6 +322,7 @@ export interface AgentDeviceLaunchers {
   readonly bind: (input: {
     readonly session: string;
     readonly targetArgs: ReadonlyArray<string>;
+    readonly entryPath?: string | undefined;
   }) => Effect.Effect<string, DeviceError>;
   /** Removes every launcher whose session is not in `live`. */
   readonly prune: (live: ReadonlySet<string>) => Effect.Effect<void>;
@@ -1427,7 +1430,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
             reason:
               "Agent device access requires enabled device support, agent access, and an available simulator platform on this host.",
           });
-        const { configPath, agentDeviceId, boundSession, installDirectory } =
+        const { configPath, agentDeviceId, boundSession, installDirectory, entryPath } =
           yield* lifecycleLock.withPermit(
             Effect.gen(function* () {
               if (hosts.get(host.id) !== host)
@@ -1443,6 +1446,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                   agentDeviceId: endpoint.agentDeviceId,
                   boundSession: endpoint.session,
                   installDirectory: endpoint.installDirectory,
+                  entryPath: endpoint.entryPath,
                 };
               }
               if (!ready.agentDevice)
@@ -1456,6 +1460,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
                 agentDeviceId: input.deviceId,
                 boundSession: undefined,
                 installDirectory: undefined,
+                entryPath: undefined,
               };
             }),
           );
@@ -1471,10 +1476,12 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
           session,
           args: ["--config", configPath, "--session", session],
           installDirectory,
+          ...(entryPath === undefined ? {} : { entryPath }),
         };
       }),
       agentLauncher: Effect.fn("DeviceService.agentLauncher")(function* ({
         targetArgs,
+        entryPath,
         ...target
       }) {
         if (!launchers)
@@ -1499,7 +1506,11 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
               )
             )
               return Option.none();
-            const launcher = yield* launchers.bind({ session, targetArgs });
+            const launcher = yield* launchers.bind({
+              session,
+              targetArgs,
+              ...(entryPath === undefined ? {} : { entryPath }),
+            });
             boundLaunchers.set(session, launcher);
             return Option.some(launcher);
           }),
@@ -1621,10 +1632,17 @@ export const make = Effect.gen(function* () {
   const launchers: AgentDeviceLaunchers = {
     bind: Effect.fn("DeviceService.bindLauncher")(
       function* (input) {
-        const entryPath = yield* agentCli;
-        // The unbound launcher stays current for agents that still call it with flags.
-        yield* ensureAgentDeviceShim({ entryPath, stateDir: config.stateDir });
-        return yield* bindAgentDeviceLauncher({ entryPath, stateDir: config.stateDir, ...input });
+        const entryPath = input.entryPath ?? (yield* agentCli);
+        if (input.entryPath === undefined) {
+          // The unbound launcher stays current for agents that still call it with flags.
+          yield* ensureAgentDeviceShim({ entryPath, stateDir: config.stateDir });
+        }
+        return yield* bindAgentDeviceLauncher({
+          entryPath,
+          stateDir: config.stateDir,
+          session: input.session,
+          targetArgs: input.targetArgs,
+        });
       },
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
