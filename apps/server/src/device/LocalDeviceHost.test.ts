@@ -486,7 +486,7 @@ it.effect("keeps local Android and iOS available without ffmpeg", () =>
       }),
     );
     expect((yield* onTestHost(host.summary)).platforms).toEqual([
-      { platform: "ios", available: true },
+      { platform: "ios", available: true, runtime: "xcode" },
       { platform: "android", available: true },
     ]);
     expect(yield* onTestHost(host.platformAvailability("android"))).toEqual({
@@ -496,6 +496,7 @@ it.effect("keeps local Android and iOS available without ffmpeg", () =>
     expect(yield* onTestHost(host.platformAvailability("ios"))).toEqual({
       platform: "ios",
       available: true,
+      runtime: "xcode",
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -623,6 +624,7 @@ it.effect(
       expect(yield* host.platformAvailability("ios")).toEqual({
         platform: "ios",
         available: true,
+        runtime: "xsim",
       });
 
       const agentReady = yield* host.ensureAgentReady(() => Effect.void);
@@ -658,3 +660,75 @@ it.effect(
       expect(yield* fs.exists(`${baseDir}/tools`)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+describe("AgentDevice directory permissions and diagnostics", () => {
+  it.effect(
+    "strips group/other write bits on owned baseDir/stateDir, locks device dirs to 0700, and sets ELECTRON_RUN_AS_NODE=1",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { host, baseDir, stateDir, hub, runs } = yield* agentFixture((agentStateDir) =>
+          Effect.gen(function* () {
+            yield* fs
+              .writeFileString(
+                `${agentStateDir}/daemon.json`,
+                JSON.stringify({
+                  httpPort: 45123,
+                  token: "daemon-token",
+                  version: AGENT_DEVICE_VERSION,
+                }),
+              )
+              .pipe(Effect.orDie);
+            return processOutput(0, JSON.stringify({ data: { devices: [] } }));
+          }),
+        );
+        const userdataDir = path.join(baseDir, "userdata");
+        const deviceDir = path.dirname(stateDir);
+        yield* fs.chmod(baseDir, 0o775);
+        yield* fs.chmod(userdataDir, 0o775);
+        yield* fs.chmod(deviceDir, 0o775);
+        yield* fs.chmod(stateDir, 0o775);
+
+        yield* host.ensureAgentReady(() => Effect.void);
+
+        expect((yield* fs.stat(baseDir)).mode & 0o022).toBe(0);
+        expect((yield* fs.stat(userdataDir)).mode & 0o022).toBe(0);
+        expect((yield* fs.stat(deviceDir)).mode & 0o777).toBe(0o700);
+        expect((yield* fs.stat(stateDir)).mode & 0o777).toBe(0o700);
+        expect(hub.spawnedEnvironments[0]?.ELECTRON_RUN_AS_NODE).toBe("1");
+        const deviceProbe = runs.find((entry) => entry.args.includes("devices"));
+        expect(deviceProbe?.env?.ELECTRON_RUN_AS_NODE).toBe("1");
+
+        yield* host.stop;
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("surfaces daemon_state_root_unsafe detail message from agent-device JSON errors", () =>
+    Effect.gen(function* () {
+      const failureJson = JSON.stringify({
+        success: false,
+        error: {
+          code: "COMMAND_FAILED",
+          message:
+            "Refusing to use the daemon state directory: ancestor is writable by group or others.",
+          details: {
+            reason: "daemon_state_root_unsafe",
+            problem: "group-or-other-writable-ancestor",
+          },
+        },
+      });
+      const { host } = yield* agentFixture(() => Effect.succeed(processOutput(1, failureJson)));
+      const error = yield* host.ensureAgentReady(() => Effect.void).pipe(Effect.flip);
+      expect(error).toMatchObject({
+        _tag: "AgentDeviceStartError",
+        reason: "daemon_state_root_unsafe",
+        exitCode: 1,
+      });
+      expect(error.message).toContain(
+        "Refusing to use the daemon state directory: ancestor is writable by group or others.",
+      );
+      yield* host.stop;
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});

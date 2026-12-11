@@ -186,6 +186,7 @@ export type DeviceSummary = typeof DeviceSummary.Type;
 export const DevicePlatformAvailability = Schema.Struct({
   platform: DevicePlatform,
   available: Schema.Boolean,
+  runtime: Schema.optional(Schema.Literals(["xcode", "xsim"])),
   reason: Schema.optional(Schema.String),
 });
 export type DevicePlatformAvailability = typeof DevicePlatformAvailability.Type;

@@ -72,4 +72,77 @@ describe("device setup guidance", () => {
     });
     expect(platformSetupStatus(state, "android").ready).toBe(false);
   });
+
+  it("reports Linux xsim instead of Xcode when iOS uses xsim with zero or ready devices", () => {
+    const emptyXsim = deviceState({
+      hosts: [
+        {
+          id: "local",
+          kind: "local",
+          label: "This machine",
+          hubInstalled: true,
+          agentDeviceInstalled: false,
+          platforms: [
+            { platform: "ios", available: true, runtime: "xsim" },
+            { platform: "android", available: true },
+          ],
+        },
+      ],
+      devices: [],
+    });
+    expect(platformSetupStatus(emptyXsim, "ios")).toEqual({
+      ready: false,
+      message:
+        "xsim is installed, but no iOS Simulator device was found. Create one with xsim simctl create, or check XSIM_STATE_DIR / xtoolbox.",
+    });
+
+    const readyXsim = deviceState({
+      ...emptyXsim,
+      devices: [
+        {
+          hostId: "local",
+          id: "sim-1",
+          platform: "ios",
+          name: "iPhone 16 Pro",
+          version: "iOS 27.0",
+          booted: true,
+          physical: false,
+        },
+      ],
+    });
+    expect(platformSetupStatus(readyXsim, "ios")).toEqual({
+      ready: true,
+      message: "xsim and iOS Simulator are available.",
+    });
+
+    const remoteXsim = deviceState({
+      hostStatus: "idle",
+      hostStatuses: { linuxbox: { status: "ready" } },
+      hosts: [
+        {
+          id: "linuxbox",
+          kind: "ssh",
+          label: "Linux Build Box",
+          hubInstalled: false,
+          agentDeviceInstalled: false,
+          platforms: [{ platform: "ios", available: true, runtime: "xsim" }],
+        },
+      ],
+      devices: [
+        {
+          hostId: "linuxbox",
+          id: "sim-1",
+          platform: "ios",
+          name: "iPhone 16 Pro",
+          version: "iOS 27.0",
+          booted: false,
+          physical: false,
+        },
+      ],
+    });
+    expect(platformSetupStatus(remoteXsim, "ios")).toEqual({
+      ready: true,
+      message: "xsim and iOS Simulator are available on Linux Build Box.",
+    });
+  });
 });

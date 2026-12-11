@@ -98,10 +98,14 @@ const decodeAgentDeviceFailure = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Struct({
       error: Schema.Struct({
-        details: Schema.Struct({
-          reason: Schema.String,
-          inspection: Schema.optional(Schema.Struct({ reason: Schema.String })),
-        }),
+        message: Schema.optional(Schema.String),
+        hint: Schema.optional(Schema.String),
+        details: Schema.optional(
+          Schema.Struct({
+            reason: Schema.String,
+            inspection: Schema.optional(Schema.Struct({ reason: Schema.String })),
+          }),
+        ),
       }),
     }),
   ),
@@ -302,6 +306,49 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   const executablePath = yield* HostProcess.ExecutablePath;
   const workingDirectory = yield* HostProcess.WorkingDirectory;
   const hostPlatform = yield* HostProcess.Platform;
+  const hostUid = yield* Effect.serviceOption(HostProcess.UserId);
+  const ensurePrivateAgentDeviceDirs = Effect.fn("LocalDeviceHost.ensurePrivateAgentDeviceDirs")(
+    function* (stateDir: string) {
+      yield* fs.makeDirectory(stateDir, { recursive: true, mode: 0o700 }).pipe(Effect.ignore);
+      if (hostPlatform === "win32" || Option.isNone(hostUid)) return;
+      const uid = hostUid.value;
+      const rootDir = path.parse(stateDir).root;
+      // agent-device rejects group/other-writable ancestors along stateDir; strip 0o022 on owned base/state roots and lock device dirs to 0o700.
+      const ownedAncestors = new Set<string>([config.baseDir, config.stateDir]);
+      for (let cursor = config.stateDir; cursor && cursor !== rootDir;) {
+        if (cursor === config.baseDir || !path.relative(config.baseDir, cursor).startsWith("..")) {
+          ownedAncestors.add(cursor);
+        }
+        const parent = path.dirname(cursor);
+        if (parent === cursor || cursor === config.baseDir) break;
+        cursor = parent;
+      }
+      for (const dir of ownedAncestors) {
+        if (!dir || dir === rootDir) continue;
+        const info = yield* fs.stat(dir).pipe(Effect.option);
+        if (
+          info._tag === "Some" &&
+          info.value.type === "Directory" &&
+          Option.contains(info.value.uid, uid) &&
+          (info.value.mode & 0o022) !== 0
+        ) {
+          yield* fs.chmod(dir, info.value.mode & ~0o022 & 0o777).pipe(Effect.ignore);
+        }
+      }
+      for (const dir of new Set([path.dirname(stateDir), stateDir])) {
+        if (!dir || dir === rootDir) continue;
+        const info = yield* fs.stat(dir).pipe(Effect.option);
+        if (
+          info._tag === "Some" &&
+          info.value.type === "Directory" &&
+          Option.contains(info.value.uid, uid) &&
+          (info.value.mode & 0o777) !== 0o700
+        ) {
+          yield* fs.chmod(dir, 0o700).pipe(Effect.ignore);
+        }
+      }
+    },
+  );
   // Resolved per use: the desktop shell snapshot can select another SDK after the host exists.
   const currentSdk = androidSdk.pipe(
     Effect.provideService(FileSystem.FileSystem, fs),
@@ -334,7 +381,13 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       Effect.provideService(HostProcess.Platform, hostPlatform),
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
     );
-    return reason === null ? { platform, available: true } : { platform, available: false, reason };
+    return reason === null
+      ? {
+          platform,
+          available: true,
+          ...(platform === "ios" ? { runtime: hostPlatform === "linux" ? "xsim" : "xcode" } : {}),
+        }
+      : { platform, available: false, reason };
   });
 
   const summary: Effect.Effect<DeviceHostSummary> = Effect.gen(function* () {
@@ -474,9 +527,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
   ): Effect.fn.Return<HubProcess, DeviceHost.DeviceHostError> {
     yield* reapStaleHub;
     const stamp = yield* emulatorStamp;
-    yield* fs
-      .makeDirectory(agentDeviceStateDir(path, config.stateDir), { recursive: true })
-      .pipe(Effect.ignore);
+    yield* ensurePrivateAgentDeviceDirs(agentDeviceStateDir(path, config.stateDir));
     // The hub records its token in this folder, kept with the rest of the server's state.
     const hubStateDir = path.join(config.stateDir, "device", "hub");
     yield* fs.makeDirectory(hubStateDir, { recursive: true, mode: 0o700 }).pipe(Effect.ignore);
@@ -516,7 +567,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
               shell: false,
               stdout: "pipe",
               stderr: "pipe",
-              env: { ...env, EXPO_DEVICE_HUB_STATE_DIR: hubStateDir },
+              env: { ...env, ELECTRON_RUN_AS_NODE: "1", EXPO_DEVICE_HUB_STATE_DIR: hubStateDir },
             },
           ),
         )
@@ -650,10 +701,11 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     | DeviceHost.AgentDeviceStartError
   > {
     const stateDir = agentDeviceStateDir(path, config.stateDir);
-    yield* fs.makeDirectory(stateDir, { recursive: true }).pipe(Effect.ignore);
+    yield* ensurePrivateAgentDeviceDirs(stateDir);
     const existing = yield* readDaemonFile().pipe(Effect.option);
     const daemonEnvironment: NodeJS.ProcessEnv = {
       ...(yield* currentHostEnvironment),
+      ELECTRON_RUN_AS_NODE: "1",
       AGENT_DEVICE_STATE_DIR: stateDir,
       AGENT_DEVICE_DAEMON_SERVER_MODE: "http",
       // Disable the five-minute idle timeout; the server owns shutdown.
@@ -736,7 +788,8 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     }
     if (result.code !== 0) {
       const failure = decodeAgentDeviceFailure(result.stdout);
-      const details = Option.isSome(failure) ? failure.value.error.details : undefined;
+      const agentError = Option.isSome(failure) ? failure.value.error : undefined;
+      const details = agentError?.details;
       const reason =
         details?.reason === "daemon_registration_unproven"
           ? details.inspection?.reason === "non-directory"
@@ -744,12 +797,16 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
             : "daemon_registration_unproven"
           : details?.reason === "daemon_retirement_unconfirmed"
             ? "daemon_retirement_unconfirmed"
-            : "command_failed";
+            : details?.reason === "daemon_state_root_unsafe"
+              ? "daemon_state_root_unsafe"
+              : "command_failed";
+      const detailMessage = agentError?.message?.trim() || undefined;
       return yield* new DeviceHost.AgentDeviceStartError({
         hostId,
         stateDir,
         exitCode: result.code === null ? null : Number(result.code),
         reason,
+        ...(detailMessage ? { detailMessage } : {}),
         cause: result,
       });
     }
@@ -797,7 +854,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
         "--state-dir",
         agentDeviceStateDir(path, config.stateDir),
       ],
-      env: { ...hostEnvironment, AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1" },
+      env: { ...hostEnvironment, ELECTRON_RUN_AS_NODE: "1", AGENT_DEVICE_NO_UPDATE_NOTIFIER: "1" },
       timeout: Duration.seconds(10),
       timeoutBehavior: "timedOutResult",
     });

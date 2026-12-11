@@ -110,9 +110,12 @@ export function platformSetupStatus(
       .filter((candidate) => candidate.platform === platform)
       .map((candidate) => ({ ...candidate, host })),
   );
-  const supportingHosts = availabilities
-    .filter((candidate) => candidate.available)
-    .map((candidate) => candidate.host);
+  const supportingAvailabilities = availabilities.filter((candidate) => candidate.available);
+  const supportingHosts = supportingAvailabilities.map((candidate) => candidate.host);
+  const usesXsim =
+    platform === "ios" &&
+    supportingAvailabilities.some((candidate) => candidate.runtime === "xsim") &&
+    supportingAvailabilities.every((candidate) => candidate.runtime === "xsim");
   if (supportingHosts.length === 0) {
     return {
       ready: false,
@@ -143,11 +146,17 @@ export function platformSetupStatus(
       ready: false,
       message:
         platform === "ios"
-          ? resolve(
-              msg(
-                "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components.",
-              ),
-            )
+          ? usesXsim
+            ? resolve(
+                msg(
+                  "xsim is installed, but no iOS Simulator device was found. Create one with xsim simctl create, or check XSIM_STATE_DIR / xtoolbox.",
+                ),
+              )
+            : resolve(
+                msg(
+                  "Xcode is installed, but no iOS Simulator is available. Install a runtime in Xcode Settings → Components.",
+                ),
+              )
           : resolve(
               msg(
                 "The Android SDK is installed, but no Android device was found. Connect a phone with USB debugging on, or create a virtual device in Android Studio → Device Manager.",
@@ -167,9 +176,13 @@ export function platformSetupStatus(
           ? resolve(msg`${{ host }} starts iOS Simulators in the cloud with Expo Simulators.`)
           : resolve(msg`${{ host }} starts Android emulators in the cloud with Expo Simulators.`)
         : platform === "ios"
-          ? host
-            ? resolve(msg`Xcode and iOS Simulator are available on ${{ host }}.`)
-            : resolve(msg("Xcode and iOS Simulator are available."))
+          ? usesXsim
+            ? host
+              ? resolve(msg`xsim and iOS Simulator are available on ${{ host }}.`)
+              : resolve(msg("xsim and iOS Simulator are available."))
+            : host
+              ? resolve(msg`Xcode and iOS Simulator are available on ${{ host }}.`)
+              : resolve(msg("Xcode and iOS Simulator are available."))
           : host
             ? resolve(msg`The Android SDK and Emulator are available on ${{ host }}.`)
             : resolve(msg("The Android SDK is available.")),
