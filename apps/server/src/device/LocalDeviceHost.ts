@@ -75,6 +75,10 @@ const DAEMON_READY_TIMEOUT_MS = 30_000;
 const DAEMON_POLL_MS = 100;
 const HUB_RESTART_STABLE_UPTIME_MS = 60_000;
 const HUB_RESTART_MAX_DELAY_MS = 30_000;
+// xsim's boot/prewarm/bootstatus commands spawn long-lived host daemons (xsim-serve,
+// xsim-gpud, iokit-power-bridge) without calling setsid(); running them without a
+// dedicated process group stops Effect's scope finalizer from SIGTERMing them on exit 0.
+const XSIM_DAEMON_SPAWNING_SUBCOMMANDS = new Set(["boot", "prewarm", "bootstatus"]);
 
 // Persist hub state so restarts without finalizers can clean up orphaned loopback listeners.
 const HubStateFile = Schema.Struct({
@@ -871,9 +875,16 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       readonly timeoutMs?: number;
       readonly stdin?: string;
       readonly maxOutputBytes?: number;
+      readonly detached?: boolean | undefined;
     },
   ) => {
     const invocation = simctlInvocation(xsim, simctlArgs);
+    const subcommand = simctlArgs[0];
+    const detached =
+      options?.detached ??
+      (subcommand !== undefined && XSIM_DAEMON_SPAWNING_SUBCOMMANDS.has(subcommand)
+        ? false
+        : undefined);
     return currentSdk.pipe(
       Effect.flatMap((sdk) =>
         runner.run({
@@ -883,6 +894,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
           env: deviceHostEnvironment(environment, sdk.root, hostPlatform, path),
           timeout: Duration.millis(options?.timeoutMs ?? 20_000),
           timeoutBehavior: "timedOutResult",
+          ...(detached === undefined ? {} : { detached }),
           ...(options?.stdin === undefined ? {} : { stdin: options.stdin }),
           ...(options?.maxOutputBytes === undefined
             ? {}

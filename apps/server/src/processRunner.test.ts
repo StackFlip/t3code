@@ -28,6 +28,7 @@ type ChildProcessCommand = {
   readonly args: ReadonlyArray<string>;
   readonly options: {
     readonly shell?: boolean | string;
+    readonly detached?: boolean;
   };
 };
 
@@ -201,6 +202,28 @@ describe("runProcess", () => {
 
       expect(result.stdout).toBe("stdin payload");
       expect(result.code).toBe(0);
+    }),
+  );
+
+  it.effect("forwards detached: false when specified and omits it by default", () =>
+    Effect.gen(function* () {
+      const seenDetached: Array<boolean | undefined> = [];
+      const spawner = makeSpawner((command) => {
+        seenDetached.push(command.options.detached);
+        return Effect.succeed(makeHandle({ stdout: "ok" }));
+      });
+
+      yield* runWith(spawner)({
+        command: "fake",
+        args: ["default-detached"],
+      });
+      yield* runWith(spawner)({
+        command: "fake",
+        args: ["explicit-non-detached"],
+        detached: false,
+      });
+
+      expect(seenDetached).toEqual([undefined, false]);
     }),
   );
 });
@@ -398,5 +421,35 @@ describe("ProcessRunner.layer", () => {
 
         expect(result.stdout.trim()).toBe("still launching");
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+    "leaves a daemon child alive after exit when detached is false",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const result = yield* runner.run({
+          command: "sh",
+          args: ["-c", 'sleep 30 </dev/null >/dev/null 2>&1 & printf "%s" "$!"'],
+          detached: false,
+        });
+        const bgPid = Number(result.stdout.trim());
+        expect(Number.isInteger(bgPid) && bgPid > 0).toBe(true);
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            try {
+              process.kill(bgPid, "SIGKILL");
+            } catch {}
+          }),
+        );
+
+        const stat = yield* fs.readFileString(`/proc/${bgPid}/stat`);
+        const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
+        expect(state).not.toMatch(/^[ZX]$/);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(layerLaunched.pipe(Layer.provideMerge(NodeServices.layer))),
+      ),
   );
 });

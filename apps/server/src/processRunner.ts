@@ -33,6 +33,13 @@ export interface ProcessRunInput {
   readonly truncatedMarker?: string | undefined;
   /** Timed-out results discard partial stdout/stderr. */
   readonly timeoutBehavior?: "error" | "timedOutResult" | undefined;
+  /**
+   * Overrides POSIX process-group detachment (`ChildProcess.make` `detached` option).
+   * Pass `false` for short-lived launcher commands that intentionally leave background
+   * daemons running in their process group (e.g. `xsim simctl boot`), so Effect's
+   * scoped spawner does not SIGTERM those daemons on exit.
+   */
+  readonly detached?: boolean | undefined;
 }
 
 export interface ProcessRunOutput {
@@ -304,6 +311,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
           : {}),
         shell: spawnCommand.shell,
         forceKillAfter: FORCE_KILL_AFTER,
+        ...(input.detached === undefined ? {} : { detached: input.detached }),
       }),
     )
     .pipe(

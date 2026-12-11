@@ -649,12 +649,34 @@ it.effect(
 
       const appearance = yield* agentReady.run("xcrun", ["simctl", "appearance", udid, "dark"]);
       expect(appearance.code).toBe(0);
-      expect(
-        runnerCalls.some(
-          (call) =>
-            call.command === xsimBin && call.args.join(" ") === `simctl appearance ${udid} dark`,
-        ),
-      ).toBe(true);
+      const appearanceCall = runnerCalls.find(
+        (call) =>
+          call.command === xsimBin && call.args.join(" ") === `simctl appearance ${udid} dark`,
+      );
+      expect(appearanceCall).toBeDefined();
+      expect(appearanceCall?.detached).toBeUndefined();
+
+      const bootId = DeviceId.make("XSIM-LOCAL-BOOT");
+      yield* agentReady.devices.boot({
+        id: bootId,
+        platform: "ios",
+        name: "iPhone 17e",
+        version: "iOS 26.5",
+        booted: false,
+        physical: false,
+      });
+      const bootCall = runnerCalls.find(
+        (call) => call.command === xsimBin && call.args.join(" ") === `simctl boot ${bootId}`,
+      );
+      expect(bootCall?.detached).toBe(false);
+
+      const bootStatus = yield* agentReady.run("xcrun", ["simctl", "bootstatus", udid, "-b"]);
+      expect(bootStatus.code).toBe(0);
+      const bootStatusCall = runnerCalls.find(
+        (call) =>
+          call.command === xsimBin && call.args.join(" ") === `simctl bootstatus ${udid} -b`,
+      );
+      expect(bootStatusCall?.detached).toBe(false);
 
       yield* host.stop;
       expect(yield* fs.exists(`${baseDir}/tools`)).toBe(false);
