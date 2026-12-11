@@ -1083,7 +1083,10 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       );
       const candidate = helperPaths(hubTool);
       const [axExists, cliExists] = yield* Effect.all([
-        fs.exists(candidate.serveSimAxSettings).pipe(Effect.orElseSucceed(() => false)),
+        // serve-sim-ax-settings is a macOS Mach-O helper that cannot run inside Linux xsim.
+        hostPlatform === "darwin"
+          ? fs.exists(candidate.serveSimAxSettings).pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(false),
         fs.exists(candidate.serveSimCli).pipe(Effect.orElseSucceed(() => false)),
       ]);
       const next: RunningHost = {

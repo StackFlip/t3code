@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Low-level Unix socket HTTP, executable stat, and MJPEG stream helpers.
+// @effect-diagnostics nodeBuiltinImport:off -- Low-level Unix socket HTTP, WebSocket framing, executable stat, and XSF0/MJPEG stream helpers.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
 import * as NodePath from "node:path";
@@ -573,4 +574,173 @@ export const attachJpegStreamParser = (
     readable.off("data", onData);
     buffer = Buffer.alloc(0);
   };
+};
+
+export const XSIM_XSF0_HEADER_LEN = 25;
+export const XSIM_XSF0_CODEC_H264 = 1;
+export const XSIM_XSF0_CODEC_MJPEG = 2;
+const XSIM_XSF0_MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const XSIM_XSF0_MAGIC = Buffer.from("XSF0", "ascii");
+
+export interface XsimXsf0Frame {
+  readonly codec: number;
+  readonly width: number;
+  readonly height: number;
+  readonly seq: bigint;
+  readonly payload: Buffer;
+}
+
+export interface AvccAccessUnitParts {
+  readonly sps: Buffer | null;
+  readonly pps: Buffer | null;
+  readonly isKeyframe: boolean;
+  readonly samplePayload: Buffer;
+}
+
+/** Parses 25-byte `XSF0` video packets from an `xsim-serve` stream into typed frames. */
+export const attachXsf0StreamParser = (
+  readable: NodeJS.ReadableStream,
+  onFrame: (frame: XsimXsf0Frame) => void,
+  onError?: (err: Error) => void,
+): (() => void) => {
+  let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  let detached = false;
+
+  const detach = () => {
+    if (detached) return;
+    detached = true;
+    readable.off("data", onData);
+    buffer = Buffer.alloc(0);
+  };
+
+  const fail = (message: string) => {
+    detach();
+    onError?.(new Error(message));
+  };
+
+  const onData = (chunk: Buffer) => {
+    if (detached) return;
+    buffer = buffer.byteLength === 0 ? chunk : Buffer.concat([buffer, chunk]);
+    while (buffer.byteLength >= XSIM_XSF0_HEADER_LEN) {
+      if (!buffer.subarray(0, 4).equals(XSIM_XSF0_MAGIC)) {
+        fail("Invalid XSF0 stream magic");
+        return;
+      }
+      const codec = buffer[4]!;
+      const width = buffer.readUInt32BE(5);
+      const height = buffer.readUInt32BE(9);
+      const seq = buffer.readBigUInt64BE(13);
+      const payloadLen = buffer.readUInt32BE(21);
+      if (
+        (codec !== XSIM_XSF0_CODEC_H264 && codec !== XSIM_XSF0_CODEC_MJPEG) ||
+        width === 0 ||
+        height === 0 ||
+        payloadLen > XSIM_XSF0_MAX_PAYLOAD_BYTES
+      ) {
+        fail(`Invalid XSF0 header (codec=${codec}, ${width}x${height}, len=${payloadLen})`);
+        return;
+      }
+      if (buffer.byteLength < XSIM_XSF0_HEADER_LEN + payloadLen) {
+        return;
+      }
+      const payload = Buffer.from(
+        buffer.subarray(XSIM_XSF0_HEADER_LEN, XSIM_XSF0_HEADER_LEN + payloadLen),
+      );
+      buffer = buffer.subarray(XSIM_XSF0_HEADER_LEN + payloadLen);
+      onFrame({ codec, width, height, seq, payload });
+      if (detached) return;
+    }
+  };
+
+  readable.on("data", onData);
+  return detach;
+};
+
+/** Splits an `xsim-serve` 4-byte length-prefixed AVCC access unit into SPS/PPS parameter sets and slice NALs. */
+export const parseAvccAccessUnit = (avccPayload: Buffer): AvccAccessUnitParts => {
+  let sps: Buffer | null = null;
+  let pps: Buffer | null = null;
+  let isKeyframe = false;
+  const sampleChunks: Array<Buffer> = [];
+  let offset = 0;
+
+  while (offset + 4 <= avccPayload.byteLength) {
+    const nalLen = avccPayload.readUInt32BE(offset);
+    if (nalLen === 0 || offset + 4 + nalLen > avccPayload.byteLength) {
+      break;
+    }
+    const nal = avccPayload.subarray(offset + 4, offset + 4 + nalLen);
+    const nalType = nal[0]! & 0x1f;
+    if (nalType === 7) {
+      sps = Buffer.from(nal);
+    } else if (nalType === 8) {
+      pps = Buffer.from(nal);
+    } else {
+      if (nalType === 5) {
+        isKeyframe = true;
+      }
+      sampleChunks.push(avccPayload.subarray(offset, offset + 4 + nalLen));
+    }
+    offset += 4 + nalLen;
+  }
+
+  return {
+    sps,
+    pps,
+    isKeyframe,
+    samplePayload: sampleChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(sampleChunks),
+  };
+};
+
+/** Encodes ISO/IEC 14496-15 `AVCDecoderConfigurationRecord` (`avcC`) from single SPS and PPS NAL units. */
+export const buildAvcDecoderConfigRecord = (sps: Buffer, pps: Buffer): Buffer | null => {
+  if (
+    sps.byteLength < 4 ||
+    pps.byteLength < 1 ||
+    sps.byteLength > 0xffff ||
+    pps.byteLength > 0xffff
+  ) {
+    return null;
+  }
+  const record = Buffer.allocUnsafe(11 + sps.byteLength + pps.byteLength);
+  record[0] = 0x01;
+  record[1] = sps[1]!;
+  record[2] = sps[2]!;
+  record[3] = sps[3]!;
+  record[4] = 0xff;
+  record[5] = 0xe1;
+  record.writeUInt16BE(sps.byteLength, 6);
+  sps.copy(record, 8);
+  const ppsOffset = 8 + sps.byteLength;
+  record[ppsOffset] = 0x01;
+  record.writeUInt16BE(pps.byteLength, ppsOffset + 1);
+  pps.copy(record, ppsOffset + 3);
+  return record;
+};
+
+/** Encodes a single RFC 6455 masked client WebSocket frame. */
+export const encodeWsClientFrame = (opcode: number, payload: Uint8Array): Buffer => {
+  const len = payload.byteLength;
+  let header: Buffer;
+  if (len < 126) {
+    header = Buffer.allocUnsafe(2);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | len;
+  } else if (len < 65536) {
+    header = Buffer.allocUnsafe(4);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.allocUnsafe(10);
+    header[0] = 0x80 | (opcode & 0x0f);
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const mask = NodeCrypto.randomBytes(4);
+  const masked = Buffer.from(payload);
+  for (let i = 0; i < masked.byteLength; i += 1) {
+    masked[i] = masked[i]! ^ mask[i % 4]!;
+  }
+  return Buffer.concat([header, mask, masked]);
 };

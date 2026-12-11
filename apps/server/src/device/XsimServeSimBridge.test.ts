@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
+import type * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -333,6 +334,280 @@ describe("XsimServeSimBridge", () => {
             }),
           );
           assert.equal(rpcClose.status, 200);
+        }),
+      ),
+  );
+
+  it.effect(
+    "streams H.264 XSF0 into AVCC envelopes and forwards touch input over a single persistent /ws socket",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const dir = yield* withTempDir("t3-xsim-h264-ws-");
+          const socketPath = NodePath.join(dir, "serve.sock");
+          const udid = "IOS-SIM-H264";
+          const sps = Buffer.from([0x67, 0x64, 0x00, 0x28, 0xac]);
+          const pps = Buffer.from([0x68, 0xee, 0x3c, 0x80]);
+          const idr = Buffer.from([0x65, 0x88, 0x84, 0x21]);
+          const delta = Buffer.from([0x41, 0x9a, 0x22, 0x33]);
+          const lenPrefix = (nal: Buffer) => {
+            const out = Buffer.allocUnsafe(4 + nal.byteLength);
+            out.writeUInt32BE(nal.byteLength, 0);
+            nal.copy(out, 4);
+            return out;
+          };
+          const buildXsf0 = (seq: bigint, payload: Buffer) => {
+            const hdr = Buffer.allocUnsafe(25);
+            hdr.write("XSF0", 0, "ascii");
+            hdr[4] = 1;
+            hdr.writeUInt32BE(1170, 5);
+            hdr.writeUInt32BE(2532, 9);
+            hdr.writeBigUInt64BE(seq, 13);
+            hdr.writeUInt32BE(payload.byteLength, 21);
+            return Buffer.concat([hdr, payload]);
+          };
+
+          const keyPayload = Buffer.concat([lenPrefix(sps), lenPrefix(pps), lenPrefix(idr)]);
+          const deltaPayload = lenPrefix(delta);
+          let wsUpgrades = 0;
+          const httpInputs: Array<Buffer> = [];
+          const wsInputs: Array<Buffer> = [];
+          const upstreamSockets = new Set<NodeNet.Socket>();
+
+          let resolveInputsReady: (() => void) | null = null;
+          const inputsReady = new Promise<void>((resolve) => {
+            resolveInputsReady = resolve;
+          });
+
+          const sockServer = NodeHttp.createServer((req, res) => {
+            const chunks: Array<Buffer> = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+              if (req.url === "/health") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({ ok: true, width: 390, height: 844, orientation: "portrait" }),
+                );
+                return;
+              }
+              if (req.url === "/stream.xsf0?codec=h264") {
+                res.writeHead(200, { "content-type": "application/octet-stream" });
+                res.write(buildXsf0(1n, keyPayload));
+                res.write(buildXsf0(2n, deltaPayload));
+                return;
+              }
+              if (req.url === "/input") {
+                httpInputs.push(Buffer.concat(chunks));
+                res.writeHead(200);
+                res.end("ok");
+                return;
+              }
+              res.writeHead(404);
+              res.end();
+            });
+          });
+
+          sockServer.on("upgrade", (req, socket: NodeNet.Socket, head) => {
+            if (req.url !== "/ws") {
+              socket.destroy();
+              return;
+            }
+            wsUpgrades += 1;
+            upstreamSockets.add(socket);
+            socket.on("close", () => upstreamSockets.delete(socket));
+            const accept = NodeCrypto.createHash("sha1")
+              .update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+              .digest("base64");
+            socket.write(
+              [
+                "HTTP/1.1 101 Switching Protocols",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                `Sec-WebSocket-Accept: ${accept}`,
+                "\r\n",
+              ].join("\r\n"),
+            );
+            let rx = Buffer.from(head);
+            const parseFrames = () => {
+              while (rx.byteLength >= 2) {
+                const masked = (rx[1]! & 0x80) !== 0;
+                const len = rx[1]! & 0x7f;
+                const maskLen = masked ? 4 : 0;
+                if (rx.byteLength < 2 + maskLen + len) return;
+                const maskKey = masked ? rx.subarray(2, 6) : null;
+                const payload = Buffer.from(rx.subarray(2 + maskLen, 2 + maskLen + len));
+                rx = rx.subarray(2 + maskLen + len);
+                if (maskKey) {
+                  for (let i = 0; i < payload.byteLength; i += 1) {
+                    payload[i] = payload[i]! ^ maskKey[i % 4]!;
+                  }
+                }
+                wsInputs.push(payload);
+                if (wsInputs.length >= 3) resolveInputsReady?.();
+              }
+            };
+            socket.on("data", (chunk: Buffer) => {
+              rx = Buffer.concat([rx, chunk]);
+              parseFrames();
+            });
+            parseFrames();
+          });
+
+          yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  sockServer.listen(socketPath, () => resolve());
+                }),
+            ),
+            () =>
+              Effect.promise(
+                () =>
+                  new Promise<void>((resolve) => {
+                    for (const sock of upstreamSockets) sock.destroy();
+                    sockServer.close(() => resolve());
+                  }),
+              ),
+          );
+
+          const bridge = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              startXsimServeSimBridge({
+                listSimulators: async () => [],
+                resolveSocket: async (requested) => (requested === udid ? socketPath : null),
+                runSimctl: async () => ({ stdout: "", stderr: "", code: 0 }),
+                fetchAx: async () => [],
+              }),
+            ),
+            (handle) => Effect.promise(() => handle.stop()),
+          );
+
+          const avccController = new AbortController();
+          const avccRes = yield* Effect.promise(() =>
+            fetch(`${bridge.origin}/vendor/serve-sim/helper/${udid}/stream.avcc`, {
+              headers: { authorization: `Bearer ${bridge.token}` },
+              signal: avccController.signal,
+            }),
+          );
+          assert.equal(avccRes.status, 200);
+          const reader = avccRes.body!.getReader();
+          const envelopes = yield* Effect.promise(async () => {
+            const parsed: Array<{ readonly tag: number; readonly payload: Buffer }> = [];
+            let buf = Buffer.alloc(0);
+            while (parsed.length < 3) {
+              while (buf.byteLength >= 4) {
+                const frameLen = buf.readUInt32BE(0);
+                if (buf.byteLength < 4 + frameLen) break;
+                parsed.push({
+                  tag: buf[4]!,
+                  payload: Buffer.from(buf.subarray(5, 4 + frameLen)),
+                });
+                buf = buf.subarray(4 + frameLen);
+                if (parsed.length >= 3) break;
+              }
+              if (parsed.length >= 3) break;
+              const next = await reader.read();
+              if (next.done) break;
+              buf = Buffer.concat([buf, Buffer.from(next.value)]);
+            }
+            avccController.abort();
+            return parsed;
+          });
+
+          assert.equal(envelopes.length, 3);
+          assert.equal(envelopes[0]!.tag, 0x01);
+          assert.equal(envelopes[0]!.payload[1], 0x64);
+          assert.equal(envelopes[1]!.tag, 0x02);
+          assert.deepEqual(envelopes[1]!.payload, lenPrefix(idr));
+          assert.equal(envelopes[2]!.tag, 0x03);
+          assert.deepEqual(envelopes[2]!.payload, deltaPayload);
+
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const req = NodeHttp.request(
+                  `${bridge.origin}/vendor/serve-sim/helper/ws?device=${udid}`,
+                  {
+                    headers: {
+                      authorization: `Bearer ${bridge.token}`,
+                      connection: "Upgrade",
+                      upgrade: "websocket",
+                      "sec-websocket-version": "13",
+                      "sec-websocket-key": NodeCrypto.randomBytes(16).toString("base64"),
+                    },
+                  },
+                );
+                req.on("error", reject);
+                req.on("upgrade", (_res, socket, head) => {
+                  let buf = Buffer.from(head);
+                  let received = 0;
+                  let sent = false;
+                  const drain = () => {
+                    while (buf.byteLength >= 2) {
+                      let len = buf[1]! & 0x7f;
+                      let offset = 2;
+                      if (len === 126) {
+                        if (buf.byteLength < 4) return;
+                        len = buf.readUInt16BE(2);
+                        offset = 4;
+                      }
+                      if (buf.byteLength < offset + len) return;
+                      received += 1;
+                      buf = buf.subarray(offset + len);
+                    }
+                    if (!sent && received >= 2) {
+                      sent = true;
+                      socket.write(
+                        encodeMaskedClientFrame(
+                          Buffer.concat([
+                            Buffer.from([0x03]),
+                            Buffer.from(JSON.stringify({ type: "begin", x: 0.1, y: 0.2 })),
+                          ]),
+                        ),
+                      );
+                      socket.write(
+                        encodeMaskedClientFrame(
+                          Buffer.concat([
+                            Buffer.from([0x03]),
+                            Buffer.from(JSON.stringify({ type: "move", x: 0.5, y: 0.5 })),
+                          ]),
+                        ),
+                      );
+                      socket.write(
+                        encodeMaskedClientFrame(
+                          Buffer.concat([
+                            Buffer.from([0x03]),
+                            Buffer.from(JSON.stringify({ type: "end", x: 0.9, y: 0.8 })),
+                          ]),
+                        ),
+                      );
+                      void inputsReady.then(() => {
+                        socket.end();
+                        resolve();
+                      });
+                    }
+                  };
+                  socket.on("error", reject);
+                  socket.on("data", (chunk: Buffer) => {
+                    buf = Buffer.concat([buf, chunk]);
+                    drain();
+                  });
+                  drain();
+                });
+                req.end();
+              }),
+          );
+
+          assert.equal(wsUpgrades, 1);
+          assert.equal(httpInputs.length, 0);
+          assert.deepEqual(
+            wsInputs.map((pkt) => Array.from(pkt)),
+            [
+              [1, 0, 0x03, 0xe8, 0x07, 0xd0],
+              [2, 0, 0x13, 0x88, 0x13, 0x88],
+              [3, 0, 0x23, 0x28, 0x1f, 0x40],
+            ],
+          );
         }),
       ),
   );

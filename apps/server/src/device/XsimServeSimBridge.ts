@@ -11,8 +11,14 @@ import type { HostDevice } from "./DeviceHost.ts";
 import {
   asciiToHidSequence,
   attachJpegStreamParser,
+  attachXsf0StreamParser,
+  buildAvcDecoderConfigRecord,
+  encodeWsClientFrame,
   encodeXsimInputEvent,
+  parseAvccAccessUnit,
   XSIM_HARDWARE_BUTTON,
+  XSIM_XSF0_CODEC_H264,
+  XSIM_XSF0_CODEC_MJPEG,
   type XsimAxNode,
   type XsimInputEvent,
   xsimUnixRequest,
@@ -150,13 +156,92 @@ const sendJson = (res: NodeHttp.ServerResponse, status: number, payload: unknown
   res.end(body);
 };
 
-const encodeAvccSeedPacket = (jpeg: Buffer): Buffer => {
-  const packet = Buffer.allocUnsafe(5 + jpeg.byteLength);
-  packet.writeUInt32BE(1 + jpeg.byteLength, 0);
-  packet[4] = 0x04;
-  jpeg.copy(packet, 5);
+const AVCC_TAG_KEEPALIVE = 0x00;
+const AVCC_TAG_DESCRIPTION = 0x01;
+const AVCC_TAG_KEYFRAME = 0x02;
+const AVCC_TAG_DELTA = 0x03;
+const AVCC_TAG_SEED = 0x04;
+
+const encodeAvccEnvelope = (tag: number, payload: Uint8Array): Buffer => {
+  const packet = Buffer.allocUnsafe(5 + payload.byteLength);
+  packet.writeUInt32BE(1 + payload.byteLength, 0);
+  packet[4] = tag & 0xff;
+  if (payload.byteLength > 0) {
+    Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength).copy(packet, 5);
+  }
   return packet;
 };
+
+const AVCC_KEEPALIVE_PACKET = encodeAvccEnvelope(AVCC_TAG_KEEPALIVE, Buffer.alloc(0));
+
+interface UpstreamInputChannel {
+  socketPath: string | null;
+  ws: NodeNet.Socket | null;
+  wsUnsupportedSocketPath: string | null;
+  queue: Promise<void>;
+}
+
+const openUpstreamInputWs = (
+  socketPath: string,
+): Promise<
+  | { readonly kind: "open"; readonly socket: NodeNet.Socket }
+  | { readonly kind: "unsupported" }
+  | { readonly kind: "error" }
+> =>
+  new Promise((resolve) => {
+    let settled = false;
+    const finish = (
+      result:
+        | { readonly kind: "open"; readonly socket: NodeNet.Socket }
+        | { readonly kind: "unsupported" }
+        | { readonly kind: "error" },
+    ) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    const req = NodeHttp.request({
+      socketPath,
+      path: "/ws",
+      method: "GET",
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": NodeCrypto.randomBytes(16).toString("base64"),
+      },
+      timeout: 2_000,
+    });
+
+    req.on("upgrade", (_res, socket) => {
+      if (settled) {
+        if (!socket.destroyed) socket.destroy();
+        return;
+      }
+      // Drain incoming pong/close bytes so the upstream socket never blocks.
+      socket.on("data", () => {});
+      socket.resume();
+      finish({ kind: "open", socket });
+    });
+
+    req.on("response", (res) => {
+      res.resume();
+      req.destroy();
+      finish({ kind: "unsupported" });
+    });
+
+    req.on("timeout", () => {
+      req.destroy();
+      finish({ kind: "error" });
+    });
+
+    req.on("error", () => {
+      finish({ kind: "error" });
+    });
+
+    req.end();
+  });
 
 const encodeWsServerFrame = (opcode: number, payload: Uint8Array): Buffer => {
   const len = payload.byteLength;
@@ -259,10 +344,75 @@ export async function startXsimServeSimBridge(
   const sessions = new Map<string, AgentSessionRecord>();
   const screenSizes = new Map<string, { width: number; height: number; orientation: string }>();
   const activeCleanup = new Set<() => void>();
+  const inputChannels = new Map<string, UpstreamInputChannel>();
 
-  const sendInputEvents = async (udid: string, events: ReadonlyArray<XsimInputEvent>) => {
+  const sendInputEventsOverChannel = async (
+    udid: string,
+    events: ReadonlyArray<XsimInputEvent>,
+  ): Promise<boolean> => {
+    if (events.length === 0) return true;
     const sock = await options.resolveSocket(udid);
     if (!sock) return false;
+
+    let channel = inputChannels.get(udid);
+    if (!channel) {
+      channel = {
+        socketPath: null,
+        ws: null,
+        wsUnsupportedSocketPath: null,
+        queue: Promise.resolve(),
+      };
+      inputChannels.set(udid, channel);
+    }
+
+    if (channel.ws && channel.socketPath !== sock) {
+      if (!channel.ws.destroyed) channel.ws.destroy();
+      channel.ws = null;
+    }
+    if (channel.wsUnsupportedSocketPath && channel.wsUnsupportedSocketPath !== sock) {
+      channel.wsUnsupportedSocketPath = null;
+    }
+    channel.socketPath = sock;
+
+    if (channel.wsUnsupportedSocketPath !== sock) {
+      if (!channel.ws || channel.ws.destroyed) {
+        const opened = await openUpstreamInputWs(sock);
+        if (opened.kind === "open") {
+          const ws = opened.socket;
+          channel.ws = ws;
+          const clearIfCurrent = () => {
+            if (channel.ws === ws) channel.ws = null;
+          };
+          ws.on("close", clearIfCurrent);
+          ws.on("end", clearIfCurrent);
+          ws.on("error", clearIfCurrent);
+        } else if (opened.kind === "unsupported") {
+          channel.wsUnsupportedSocketPath = sock;
+        }
+      }
+
+      if (channel.ws && !channel.ws.destroyed && channel.ws.writable) {
+        const framed = Buffer.concat(
+          events.map((event) => encodeWsClientFrame(0x02, encodeXsimInputEvent(event))),
+        );
+        const wrote = await new Promise<boolean>((resolve) => {
+          const ws = channel.ws;
+          if (!ws || ws.destroyed || !ws.writable) {
+            resolve(false);
+            return;
+          }
+          try {
+            ws.write(framed, (err) => resolve(!err));
+          } catch {
+            resolve(false);
+          }
+        });
+        if (wrote) return true;
+        if (channel.ws && !channel.ws.destroyed) channel.ws.destroy();
+        channel.ws = null;
+      }
+    }
+
     for (const event of events) {
       const payload = encodeXsimInputEvent(event);
       const res = await xsimUnixRequest(sock, {
@@ -274,6 +424,28 @@ export async function startXsimServeSimBridge(
       if (res.status >= 400) return false;
     }
     return true;
+  };
+
+  const sendInputEvents = (
+    udid: string,
+    events: ReadonlyArray<XsimInputEvent>,
+  ): Promise<boolean> => {
+    let channel = inputChannels.get(udid);
+    if (!channel) {
+      channel = {
+        socketPath: null,
+        ws: null,
+        wsUnsupportedSocketPath: null,
+        queue: Promise.resolve(),
+      };
+      inputChannels.set(udid, channel);
+    }
+    const run = channel.queue.then(() => sendInputEventsOverChannel(udid, events));
+    channel.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   };
 
   const getScreenInfo = async (
@@ -938,16 +1110,36 @@ export async function startXsimServeSimBridge(
         if (suffix === "stream.avcc" && req.method === "GET") {
           let lastFrame: Buffer | null = null;
           let closed = false;
+          let hasSentFrame = false;
+          let fallbackStarted = false;
           let detachParser: (() => void) | null = null;
           let resendTimer: ReturnType<typeof setInterval> | null = null;
           let upstreamReq: NodeHttp.ClientRequest | null = null;
+          let upstreamRes: NodeHttp.IncomingMessage | null = null;
+
+          const resetUpstream = () => {
+            if (resendTimer) {
+              clearInterval(resendTimer);
+              resendTimer = null;
+            }
+            if (detachParser) {
+              detachParser();
+              detachParser = null;
+            }
+            if (upstreamRes) {
+              upstreamRes.destroy();
+              upstreamRes = null;
+            }
+            if (upstreamReq) {
+              upstreamReq.destroy();
+              upstreamReq = null;
+            }
+          };
 
           const cleanup = () => {
             if (closed) return;
             closed = true;
-            if (resendTimer) clearInterval(resendTimer);
-            if (detachParser) detachParser();
-            if (upstreamReq) upstreamReq.destroy();
+            resetUpstream();
             activeCleanup.delete(cleanup);
             if (!res.destroyed) res.end();
           };
@@ -960,28 +1152,113 @@ export async function startXsimServeSimBridge(
           });
           res.flushHeaders?.();
 
-          resendTimer = setInterval(() => {
-            if (closed || !lastFrame || res.destroyed) return;
-            res.write(encodeAvccSeedPacket(lastFrame));
-          }, STREAM_IDLE_RESEND_MS);
+          const startMjpegFallback = () => {
+            if (closed || fallbackStarted) return;
+            fallbackStarted = true;
+            resetUpstream();
+
+            resendTimer = setInterval(() => {
+              if (closed || !lastFrame || res.destroyed) return;
+              res.write(encodeAvccEnvelope(AVCC_TAG_SEED, lastFrame));
+            }, STREAM_IDLE_RESEND_MS);
+
+            upstreamReq = xsimUnixStream(
+              sock,
+              "/stream.mjpeg",
+              (upRes) => {
+                if (closed) {
+                  upRes.destroy();
+                  return;
+                }
+                upstreamRes = upRes;
+                detachParser = attachJpegStreamParser(upRes, (jpeg) => {
+                  if (closed || res.destroyed) return;
+                  lastFrame = jpeg;
+                  hasSentFrame = true;
+                  res.write(encodeAvccEnvelope(AVCC_TAG_SEED, jpeg));
+                });
+                upRes.on("end", cleanup);
+                upRes.on("error", cleanup);
+              },
+              cleanup,
+            );
+          };
+
+          let cachedSps: Buffer | null = null;
+          let cachedPps: Buffer | null = null;
+          let lastDescription: Buffer | null = null;
 
           upstreamReq = xsimUnixStream(
             sock,
-            "/stream.mjpeg",
+            "/stream.xsf0?codec=h264",
             (upRes) => {
               if (closed) {
                 upRes.destroy();
                 return;
               }
-              detachParser = attachJpegStreamParser(upRes, (jpeg) => {
-                if (closed || res.destroyed) return;
-                lastFrame = jpeg;
-                res.write(encodeAvccSeedPacket(jpeg));
+              if ((upRes.statusCode ?? 500) !== 200) {
+                upRes.resume();
+                startMjpegFallback();
+                return;
+              }
+              upstreamRes = upRes;
+              resendTimer = setInterval(() => {
+                if (closed || !hasSentFrame || res.destroyed) return;
+                res.write(AVCC_KEEPALIVE_PACKET);
+              }, STREAM_IDLE_RESEND_MS);
+
+              detachParser = attachXsf0StreamParser(
+                upRes,
+                (frame) => {
+                  if (closed || res.destroyed) return;
+                  if (frame.codec === XSIM_XSF0_CODEC_MJPEG) {
+                    lastFrame = frame.payload;
+                    hasSentFrame = true;
+                    res.write(encodeAvccEnvelope(AVCC_TAG_SEED, frame.payload));
+                    return;
+                  }
+                  if (frame.codec === XSIM_XSF0_CODEC_H264) {
+                    const parts = parseAvccAccessUnit(frame.payload);
+                    if (parts.sps) cachedSps = parts.sps;
+                    if (parts.pps) cachedPps = parts.pps;
+                    if (cachedSps && cachedPps) {
+                      const desc = buildAvcDecoderConfigRecord(cachedSps, cachedPps);
+                      if (desc && (!lastDescription || !lastDescription.equals(desc))) {
+                        lastDescription = desc;
+                        res.write(encodeAvccEnvelope(AVCC_TAG_DESCRIPTION, desc));
+                      }
+                    }
+                    if (lastDescription && parts.samplePayload.byteLength > 0) {
+                      if (!hasSentFrame && !parts.isKeyframe) return;
+                      hasSentFrame = true;
+                      res.write(
+                        encodeAvccEnvelope(
+                          parts.isKeyframe ? AVCC_TAG_KEYFRAME : AVCC_TAG_DELTA,
+                          parts.samplePayload,
+                        ),
+                      );
+                    }
+                  }
+                },
+                () => {
+                  if (!hasSentFrame) startMjpegFallback();
+                  else cleanup();
+                },
+              );
+
+              upRes.on("end", () => {
+                if (!hasSentFrame) startMjpegFallback();
+                else cleanup();
               });
-              upRes.on("end", cleanup);
-              upRes.on("error", cleanup);
+              upRes.on("error", () => {
+                if (!hasSentFrame) startMjpegFallback();
+                else cleanup();
+              });
             },
-            cleanup,
+            () => {
+              if (!hasSentFrame) startMjpegFallback();
+              else cleanup();
+            },
           );
           return;
         }
@@ -1078,6 +1355,7 @@ export async function startXsimServeSimBridge(
       socket.write(encodeWsServerFrame(0x02, Buffer.from([IOS_TAG_INPUT_ADMITTED])));
 
       let rxBuffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+      let wsFrameChain = Promise.resolve();
       const cleanup = () => {
         activeCleanup.delete(cleanup);
         if (!socket.destroyed) socket.destroy();
@@ -1132,7 +1410,9 @@ export async function startXsimServeSimBridge(
             continue;
           }
           if (opcode === 0x02 || opcode === 0x01) {
-            void handleWsFrame(udid, rawPayload);
+            wsFrameChain = wsFrameChain
+              .then(() => handleWsFrame(udid, rawPayload))
+              .catch(() => undefined);
           }
         }
       });
@@ -1158,6 +1438,11 @@ export async function startXsimServeSimBridge(
     origin: `http://127.0.0.1:${addr.port}`,
     token,
     stop: async () => {
+      for (const channel of inputChannels.values()) {
+        if (channel.ws && !channel.ws.destroyed) channel.ws.destroy();
+        channel.ws = null;
+      }
+      inputChannels.clear();
       for (const cleanup of Array.from(activeCleanup)) cleanup();
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

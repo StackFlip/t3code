@@ -49,6 +49,7 @@ const agentFixture = Effect.fn("agentFixture")(function* (
   avdOutput: ProcessRunner.ProcessRunOutput = processOutput(0),
   previousDaemon?: typeof LocalDeviceHost.__testing.AgentDeviceDaemonFile.Type,
   environment?: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = "darwin",
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -84,7 +85,7 @@ const agentFixture = Effect.fn("agentFixture")(function* (
     Effect.provide(Layer.mergeAll(ServerConfig.layerTest(baseDir, baseDir), NetService.layer)),
     Effect.provideService(HostProcess.Environment, environment ?? { HOME: baseDir, PATH: "" }),
     Effect.provideService(HostProcess.IsExecutable, false),
-    Effect.provideService(HostProcess.Platform, "darwin"),
+    Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(
       ChildProcessSpawner.ChildProcessSpawner,
       ChildProcessSpawner.make((command) =>
@@ -752,5 +753,41 @@ describe("AgentDevice directory permissions and diagnostics", () => {
       );
       yield* host.stop;
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "omits macOS-only serve-sim-ax-settings helper on Linux hosts even when present on disk",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const { host, baseDir } = yield* agentFixture(
+          () => Effect.succeed(processOutput(0, JSON.stringify({ data: { devices: [] } }))),
+          processOutput(0, "Pixel_9\n"),
+          undefined,
+          undefined,
+          "linux",
+        );
+        const axSettingsPath = path.join(
+          baseDir,
+          "tools",
+          "expo-device-hub",
+          DEVICE_HUB_VERSION,
+          "node_modules",
+          "expo-device-hub",
+          "vendor",
+          "serve-sim",
+          "dist",
+          "simax",
+          "serve-sim-ax-settings",
+        );
+        yield* fs.makeDirectory(path.dirname(axSettingsPath), { recursive: true });
+        yield* fs.writeFileString(axSettingsPath, "");
+
+        const ready = yield* host.ensureReady(() => Effect.void);
+        expect(ready.helpers.serveSimAxSettings).toBeNull();
+
+        yield* host.stop;
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 });

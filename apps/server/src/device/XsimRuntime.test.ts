@@ -15,8 +15,12 @@ import * as ProcessRunner from "../processRunner.ts";
 import {
   asciiToHidSequence,
   attachJpegStreamParser,
+  attachXsf0StreamParser,
+  buildAvcDecoderConfigRecord,
+  encodeWsClientFrame,
   encodeXsimInputEvent,
   formatRuntimeVersion,
+  parseAvccAccessUnit,
   parseSimctlAxJson,
   parseSimctlDevicesJson,
   resolveXsimRunner,
@@ -24,7 +28,10 @@ import {
   resolveXsimStateDir,
   simctlInvocation,
   XSIM_HARDWARE_BUTTON,
+  XSIM_XSF0_CODEC_H264,
+  XSIM_XSF0_HEADER_LEN,
   xsimUnixRequest,
+  type XsimXsf0Frame,
 } from "./XsimRuntime.ts";
 
 const makeRunOutput = (code: number, stdout = "", stderr = ""): ProcessRunner.ProcessRunOutput => ({
@@ -298,4 +305,104 @@ describe("XsimRuntime", () => {
         }),
       ),
   );
+
+  it("parses chunked XSF0 streams, builds avcC records, and masks WS client frames", () => {
+    const sps = Buffer.from([0x67, 0x64, 0x00, 0x28, 0xac]);
+    const pps = Buffer.from([0x68, 0xee, 0x3c, 0x80]);
+    const idr = Buffer.from([0x65, 0x88, 0x84, 0x21]);
+    const delta = Buffer.from([0x41, 0x9a, 0x11]);
+    const lenPrefixed = (nal: Buffer) => {
+      const out = Buffer.allocUnsafe(4 + nal.byteLength);
+      out.writeUInt32BE(nal.byteLength, 0);
+      nal.copy(out, 4);
+      return out;
+    };
+    const keyAu = Buffer.concat([lenPrefixed(sps), lenPrefixed(pps), lenPrefixed(idr)]);
+    const deltaAu = lenPrefixed(delta);
+
+    const makeXsf0 = (seq: bigint, payload: Buffer) => {
+      const hdr = Buffer.allocUnsafe(XSIM_XSF0_HEADER_LEN);
+      hdr.write("XSF0", 0, "ascii");
+      hdr[4] = XSIM_XSF0_CODEC_H264;
+      hdr.writeUInt32BE(1170, 5);
+      hdr.writeUInt32BE(2532, 9);
+      hdr.writeBigUInt64BE(seq, 13);
+      hdr.writeUInt32BE(payload.byteLength, 21);
+      return Buffer.concat([hdr, payload]);
+    };
+
+    const pkt1 = makeXsf0(1n, keyAu);
+    const pkt2 = makeXsf0(2n, deltaAu);
+    const combined = Buffer.concat([pkt1, pkt2]);
+
+    const parsedFrames: Array<XsimXsf0Frame> = [];
+    const errors: Array<Error> = [];
+    const xsf0Stream = new NodeStream.PassThrough();
+    const detach = attachXsf0StreamParser(
+      xsf0Stream,
+      (frame) => parsedFrames.push(frame),
+      (err) => errors.push(err),
+    );
+    xsf0Stream.write(combined.subarray(0, 11));
+    xsf0Stream.write(combined.subarray(11, pkt1.byteLength + 7));
+    xsf0Stream.write(combined.subarray(pkt1.byteLength + 7));
+    detach();
+
+    assert.equal(errors.length, 0);
+    assert.equal(parsedFrames.length, 2);
+    assert.equal(parsedFrames[0]!.seq, 1n);
+    assert.equal(parsedFrames[0]!.width, 1170);
+    assert.equal(parsedFrames[0]!.height, 2532);
+
+    const keyParts = parseAvccAccessUnit(parsedFrames[0]!.payload);
+    assert.deepEqual(keyParts.sps, sps);
+    assert.deepEqual(keyParts.pps, pps);
+    assert.isTrue(keyParts.isKeyframe);
+    assert.deepEqual(keyParts.samplePayload, lenPrefixed(idr));
+
+    const avcC = buildAvcDecoderConfigRecord(keyParts.sps!, keyParts.pps!);
+    assert.deepEqual(Array.from(avcC!), [
+      0x01,
+      0x64,
+      0x00,
+      0x28,
+      0xff,
+      0xe1,
+      0x00,
+      sps.byteLength,
+      ...sps,
+      0x01,
+      0x00,
+      pps.byteLength,
+      ...pps,
+    ]);
+
+    const deltaParts = parseAvccAccessUnit(parsedFrames[1]!.payload);
+    assert.isNull(deltaParts.sps);
+    assert.isNull(deltaParts.pps);
+    assert.isFalse(deltaParts.isKeyframe);
+    assert.deepEqual(deltaParts.samplePayload, lenPrefixed(delta));
+
+    const badStream = new NodeStream.PassThrough();
+    const badErrors: Array<Error> = [];
+    const detachBad = attachXsf0StreamParser(
+      badStream,
+      () => {},
+      (err) => badErrors.push(err),
+    );
+    badStream.write(Buffer.alloc(XSIM_XSF0_HEADER_LEN, 0x41));
+    detachBad();
+    assert.equal(badErrors.length, 1);
+
+    const inputEvt = encodeXsimInputEvent({ kind: "touchDown", x: 0.5, y: 0.25 });
+    const frame = encodeWsClientFrame(0x02, inputEvt);
+    assert.equal(frame[0], 0x82);
+    assert.equal(frame[1], 0x80 | 6);
+    const maskKey = frame.subarray(2, 6);
+    const unmasked = Buffer.from(frame.subarray(6));
+    for (let i = 0; i < unmasked.byteLength; i += 1) {
+      unmasked[i] = unmasked[i]! ^ maskKey[i % 4]!;
+    }
+    assert.deepEqual(unmasked, Buffer.from(inputEvt));
+  });
 });
