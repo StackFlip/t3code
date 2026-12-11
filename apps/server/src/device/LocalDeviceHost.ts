@@ -940,7 +940,7 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
     );
 
   const fetchXsimAx = (xsim: XsimRunner, udid: string): Effect.Effect<ReadonlyArray<XsimAxNode>> =>
-    runSimctlWith(xsim, ["ax", udid, "--json"], { timeoutMs: 10_000 }).pipe(
+    runSimctlWith(xsim, ["a11y", "snapshot", udid, "--json"], { timeoutMs: 10_000 }).pipe(
       Effect.flatMap((result) =>
         result.code === 0
           ? parseSimctlAxJson(result.stdout).pipe(
@@ -1083,11 +1083,13 @@ export const make = Effect.fn("LocalDeviceHost.make")(function* () {
       );
       const candidate = helperPaths(hubTool);
       const [axExists, cliExists] = yield* Effect.all([
-        // serve-sim-ax-settings is a macOS Mach-O helper that cannot run inside Linux xsim.
+        // serve-sim-ax-settings and serve-sim.js target macOS CoreSimulator, not Linux xsim.
         hostPlatform === "darwin"
           ? fs.exists(candidate.serveSimAxSettings).pipe(Effect.orElseSucceed(() => false))
           : Effect.succeed(false),
-        fs.exists(candidate.serveSimCli).pipe(Effect.orElseSucceed(() => false)),
+        hostPlatform === "darwin"
+          ? fs.exists(candidate.serveSimCli).pipe(Effect.orElseSucceed(() => false))
+          : Effect.succeed(false),
       ]);
       const next: RunningHost = {
         hub,

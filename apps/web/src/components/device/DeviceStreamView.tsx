@@ -22,6 +22,7 @@ import {
   deviceStreamSessionAtom,
   type DeviceStreamSession,
   IDLE_DEVICE_STREAM_STATE,
+  registerDeviceStreamAccess,
 } from "./deviceStreamSession";
 import type { DeviceHardwareButton, DeviceScreenSize } from "@t3tools/client-runtime/device/stream";
 import { observeResize } from "~/lib/observeResize";
@@ -115,6 +116,17 @@ export function DeviceStreamView(props: {
   const access = useDeviceHubAccess(props.environmentId, props.hostId);
   const ownViewId = useId();
   const viewId = props.viewId ?? ownViewId;
+  if (access && props.visible) {
+    registerDeviceStreamAccess(
+      {
+        viewId,
+        httpBase: access.httpBase,
+        wsBase: access.wsBase,
+        deviceId: props.deviceId,
+      },
+      access,
+    );
+  }
   const session = useAtomValue(
     access && props.visible
       ? deviceStreamSessionAtom({
@@ -122,12 +134,19 @@ export function DeviceStreamView(props: {
           hostId: props.hostId,
           platform: props.platform,
           deviceId: props.deviceId,
-          access,
+          httpBase: access.httpBase,
+          wsBase: access.wsBase,
           serveSimOnly: props.serveSimOnly === true,
           viewId,
         })
       : NO_SESSION_ATOM,
   );
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- pushes rotated hub tickets into the active stream client without recreating the session
+  useEffect(() => {
+    if (session && access) {
+      session.stream.setAccess(access);
+    }
+  }, [session, access]);
   const client = session?.stream ?? null;
   const canvas = session?.canvas ?? null;
   const { status, detail, hasFrame, screen, mjpegUrl, mjpegGeneration, duoControl } =
@@ -206,26 +225,42 @@ export function DeviceStreamView(props: {
   );
   const axElements = AsyncResult.getOrElse(axResult, () => NO_AX_ELEMENTS);
 
-  const activePointer = useRef<{ id: number; x: number; y: number } | null>(null);
+  const activePointer = useRef<{ id: number; x: number; y: number; rect: DOMRect } | null>(null);
+  const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const moveRafRef = useRef<number | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears pointer ownership when its device input connection disconnects or is replaced
   useEffect(() => {
     if (!client || !inputState.connected) return;
     return () => {
       activePointer.current = null;
+      if (moveRafRef.current !== null) {
+        cancelAnimationFrame(moveRafRef.current);
+        moveRafRef.current = null;
+      }
+      pendingMoveRef.current = null;
     };
   }, [client, inputState.connected]);
-  const normalizedPoint = (event: React.PointerEvent<HTMLElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const x = (event.clientX - rect.left) / rect.width;
-    const y = (event.clientY - rect.top) / rect.height;
+  const normalizedPointFromRect = (event: React.PointerEvent<HTMLElement>, rect: DOMRect) => {
+    const x = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0;
+    const y = rect.height > 0 ? (event.clientY - rect.top) / rect.height : 0;
     return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
   };
 
   const endPointer = (event: React.PointerEvent<HTMLElement>) => {
     const pointer = activePointer.current;
     if (pointer?.id !== event.pointerId) return;
+    if (moveRafRef.current !== null) {
+      cancelAnimationFrame(moveRafRef.current);
+      moveRafRef.current = null;
+    }
+    const pendingMove = pendingMoveRef.current;
+    pendingMoveRef.current = null;
+    if (pendingMove) {
+      client?.sendTouch("move", pendingMove.x, pendingMove.y);
+    }
     activePointer.current = null;
-    const { x, y } = event.type === "lostpointercapture" ? pointer : normalizedPoint(event);
+    const { x, y } =
+      event.type === "lostpointercapture" ? pointer : normalizedPointFromRect(event, pointer.rect);
     client?.sendTouch("end", x, y);
   };
 
@@ -361,15 +396,27 @@ export function DeviceStreamView(props: {
               return;
             event.currentTarget.setPointerCapture(event.pointerId);
             (event.currentTarget.parentElement as HTMLElement | null)?.focus();
-            const { x, y } = normalizedPoint(event);
-            activePointer.current = { id: event.pointerId, x, y };
+            const rect = event.currentTarget.getBoundingClientRect();
+            const { x, y } = normalizedPointFromRect(event, rect);
+            activePointer.current = { id: event.pointerId, x, y, rect };
             client?.sendTouch("begin", x, y);
           }}
           onPointerMove={(event) => {
-            if (activePointer.current?.id !== event.pointerId) return;
-            const { x, y } = normalizedPoint(event);
-            activePointer.current = { id: event.pointerId, x, y };
-            client?.sendTouch("move", x, y);
+            const pointer = activePointer.current;
+            if (pointer?.id !== event.pointerId) return;
+            const { x, y } = normalizedPointFromRect(event, pointer.rect);
+            activePointer.current = { id: event.pointerId, x, y, rect: pointer.rect };
+            pendingMoveRef.current = { x, y };
+            if (moveRafRef.current === null) {
+              moveRafRef.current = requestAnimationFrame(() => {
+                moveRafRef.current = null;
+                const move = pendingMoveRef.current;
+                pendingMoveRef.current = null;
+                if (move && activePointer.current) {
+                  client?.sendTouch("move", move.x, move.y);
+                }
+              });
+            }
           }}
           onPointerUp={endPointer}
           onPointerCancel={endPointer}

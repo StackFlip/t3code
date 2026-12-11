@@ -44,11 +44,30 @@ export interface DeviceStreamKey {
   readonly hostId: string;
   readonly platform: DevicePlatform;
   readonly deviceId: string;
-  readonly access: DeviceHubAccess;
+  readonly httpBase: string;
+  readonly wsBase: string;
   /** See `DeviceStreamTarget.serveSimOnly`. */
   readonly serveSimOnly: boolean;
   /** Each mounted view owns its own client: one canvas cannot be in two places. */
   readonly viewId: string;
+}
+
+const latestAccessByStream = new Map<string, { id: number; access: DeviceHubAccess }>();
+let nextAccessRegistrationId = 0;
+
+const streamAccessKey = (
+  key: Pick<DeviceStreamKey, "viewId" | "httpBase" | "wsBase" | "deviceId">,
+) => `${key.viewId}\0${key.httpBase}\0${key.wsBase}\0${key.deviceId}`;
+
+/** Registers the latest `DeviceHubAccess` ticket for a view without making `wsTicket` part of the atom key. */
+export function registerDeviceStreamAccess(
+  key: Pick<DeviceStreamKey, "viewId" | "httpBase" | "wsBase" | "deviceId">,
+  access: DeviceHubAccess,
+): void {
+  latestAccessByStream.set(streamAccessKey(key), {
+    id: ++nextAccessRegistrationId,
+    access,
+  });
 }
 
 export const IDLE_DEVICE_STREAM_STATE: DeviceStreamState = {
@@ -66,6 +85,13 @@ export const IDLE_DEVICE_STREAM_STATE: DeviceStreamState = {
 /** A device's video and input connection, live while a view reads it. */
 export const deviceStreamSessionAtom = Atom.family((key: DeviceStreamKey) =>
   Atom.make((get): DeviceStreamSession => {
+    const accessEntry = latestAccessByStream.get(streamAccessKey(key));
+    const initialAccess: DeviceHubAccess = accessEntry?.access ?? {
+      httpBase: key.httpBase,
+      wsBase: key.wsBase,
+      query: {},
+      credentials: false,
+    };
     const screenAtom = deviceStreamScreenAtom(key.viewId);
     const canvas = document.createElement("canvas");
     canvas.style.display = "block";
@@ -84,7 +110,7 @@ export const deviceStreamSessionAtom = Atom.family((key: DeviceStreamKey) =>
       {
         platform: key.platform,
         deviceId: key.deviceId,
-        access: key.access,
+        access: initialAccess,
         serveSimOnly: key.serveSimOnly,
       },
       createCanvasFrameSink(canvas, () => frameListener?.()),
@@ -130,6 +156,10 @@ export const deviceStreamSessionAtom = Atom.family((key: DeviceStreamKey) =>
     get.addFinalizer(() => {
       client.stop();
       get.registry.set(screenAtom, null);
+      const accessKey = streamAccessKey(key);
+      if (accessEntry && latestAccessByStream.get(accessKey)?.id === accessEntry.id) {
+        latestAccessByStream.delete(accessKey);
+      }
     });
     client.start();
     return session;

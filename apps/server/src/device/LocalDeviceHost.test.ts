@@ -613,6 +613,26 @@ it.effect(
                 ),
               );
             }
+            if (input.command === xsimBin && input.args.includes("a11y")) {
+              return Effect.succeed(
+                processOutput(
+                  0,
+                  JSON.stringify({
+                    screen_width_px: 1170,
+                    screen_height_px: 2532,
+                    scale: 3,
+                    nodes: [
+                      {
+                        role: "Button",
+                        label: "Continue",
+                        identifier: "continue-btn",
+                        bounds_pt: { x: 20, y: 700, width: 350, height: 48 },
+                      },
+                    ],
+                  }),
+                ),
+              );
+            }
             return Effect.succeed(processOutput(0, '{"ok":true}'));
           },
         }),
@@ -630,6 +650,40 @@ it.effect(
 
       const agentReady = yield* host.ensureAgentReady(() => Effect.void);
       expect(agentReady.agentDevice).toBeNull();
+      expect(agentReady.helpers.serveSimCli).toBeNull();
+      expect(agentReady.helpers.serveSimAxSettings).toBeNull();
+      const axResponse = yield* Effect.promise(
+        () =>
+          new Promise<ReadonlyArray<{ children?: ReadonlyArray<{ AXLabel?: string }> }>>(
+            (resolve, reject) => {
+              NodeHttp.get(
+                `${agentReady.hub.origin}/vendor/serve-sim/helper/${udid}/ax`,
+                { headers: { authorization: `Bearer ${agentReady.hub.token}` } },
+                (res) => {
+                  const chunks: Array<Buffer> = [];
+                  res.on("data", (c: Buffer) => chunks.push(c));
+                  res.on("end", () => {
+                    try {
+                      resolve(
+                        JSON.parse(Buffer.concat(chunks).toString("utf8")) as ReadonlyArray<{
+                          children?: ReadonlyArray<{ AXLabel?: string }>;
+                        }>,
+                      );
+                    } catch (err) {
+                      reject(err);
+                    }
+                  });
+                },
+              ).on("error", reject);
+            },
+          ),
+      );
+      expect(axResponse[0]?.children?.[0]?.AXLabel).toBe("Continue");
+      const a11yCall = runnerCalls.find(
+        (call) =>
+          call.command === xsimBin && call.args.join(" ") === `simctl a11y snapshot ${udid} --json`,
+      );
+      expect(a11yCall).toBeDefined();
       const listed = yield* agentReady.devices.list;
       expect(listed.devices).toEqual([
         {

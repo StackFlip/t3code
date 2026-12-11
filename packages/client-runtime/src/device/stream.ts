@@ -154,7 +154,9 @@ const FRAME_DURATION_US = 16_667;
 const SEMU_MAGIC = 0x53454d55;
 const SEMU_HEADER_BYTES = 16;
 const SEMU_FLAG_KEY = 1;
-const SOFT_DECODE_QUEUE = 8;
+const SOFT_DECODE_QUEUE = 24;
+const HARD_DECODE_QUEUE = 64;
+const KEYFRAME_REQUEST_MIN_INTERVAL_MS = 500;
 // expo-device-hub 0.15.3 serve-emu input.js MAX_TEXT_BYTES limits packets to 300 UTF-8 bytes.
 const ANDROID_MAX_TEXT_BYTES = 300;
 // The pinned hub queue depth is 128; the client does not read queue rejections.
@@ -331,6 +333,7 @@ export interface DeviceStreamClient {
   readonly controlDuo: (command: DuoCommand) => void;
   readonly setDuoPanels: (panels: DuoPanelSinks | null) => void;
   readonly sendRawTouch: (phase: "begin" | "move" | "end", x: number, y: number) => void;
+  readonly setAccess: (access: DeviceHubAccess) => void;
 }
 
 const HID_USAGE_BY_CODE: Readonly<Record<string, number>> = {
@@ -417,7 +420,8 @@ export function createDeviceStreamClient(
   events: DeviceStreamEvents,
   resolve: M = mFallback,
 ): DeviceStreamClient {
-  const { access, platform, deviceId } = target;
+  let access = target.access;
+  const { platform, deviceId } = target;
   const sink = "present" in output ? output : createCanvasFrameSink(output);
   // Android normally streams over serve-emu's socket; a serve-sim-only host serves it like iOS.
   const serveSimOnly = target.serveSimOnly === true;
@@ -442,6 +446,8 @@ export function createDeviceStreamClient(
   let iosInputUnavailable = false;
   let timestamp = 0;
   let awaitingKeyframe = true;
+  let immediateReconnect = false;
+  let lastKeyframeRequestAt = 0;
   let screen: DeviceScreenSize | null = null;
   let firstFrame = false;
   let configuring = false;
@@ -674,6 +680,13 @@ export function createDeviceStreamClient(
 
   const decode = (isKey: boolean, data: Uint8Array, pts?: number | null) => {
     if (!videoDecoder || videoDecoder.state !== "configured") return;
+    if (avcc && videoDecoder.decodeQueueSize > HARD_DECODE_QUEUE) {
+      // Hard overflow: Native IDRs may lag behind sustained burst input, so force a fresh AVCC capture.
+      immediateReconnect = true;
+      controller?.abort();
+      closeDecoder();
+      return;
+    }
     if (awaitingKeyframe) {
       if (!isKey) return;
       awaitingKeyframe = false;
@@ -683,11 +696,11 @@ export function createDeviceStreamClient(
         recoverDecoder();
         return;
       }
-      // Native IDRs are spaced by frame count, so an idle simulator may take
-      // minutes to produce one. A new AVCC subscription forces a fresh IDR.
-      controller?.abort();
-      closeDecoder();
-      return;
+      if (!isKey) {
+        awaitingKeyframe = true;
+        requestKeyframe();
+        return;
+      }
     }
     try {
       videoDecoder.decode(
@@ -704,19 +717,32 @@ export function createDeviceStreamClient(
   };
 
   const requestKeyframe = () => {
-    if (platform === "android" && socket?.readyState === WebSocket.OPEN) {
+    if (platform === "android" && !avcc && socket?.readyState === WebSocket.OPEN) {
       socket.send(JSON.stringify({ type: "reset-video", ack: false }));
+      return;
+    }
+    if (avcc) {
+      const now = Date.now();
+      if (now - lastKeyframeRequestAt < KEYFRAME_REQUEST_MIN_INTERVAL_MS) return;
+      lastKeyframeRequestAt = now;
+      void fetch(httpUrl(`/helper/${device}/keyframe`), {
+        method: "POST",
+        credentials: access.credentials ? "include" : "same-origin",
+      }).catch(() => {});
     }
   };
 
-  const scheduleRetry = (channel: "video" | "input", run: () => void) => {
+  const scheduleRetry = (channel: "video" | "input", run: () => void, immediate = false) => {
     if (stopped || retryTimers.has(channel)) return;
     retryTimers.set(
       channel,
-      setTimeout(() => {
-        retryTimers.delete(channel);
-        run();
-      }, RETRY_DELAY_MS),
+      setTimeout(
+        () => {
+          retryTimers.delete(channel);
+          run();
+        },
+        immediate ? 0 : RETRY_DELAY_MS,
+      ),
     );
   };
 
@@ -864,8 +890,10 @@ export function createDeviceStreamClient(
       controller = null;
       videoController.abort();
       closeDecoder();
+      const immediate = immediateReconnect;
+      immediateReconnect = false;
       connecting(retryDetail);
-      scheduleRetry("video", () => void readIosVideo());
+      scheduleRetry("video", () => void readIosVideo(), immediate);
     }
   };
 
@@ -1157,7 +1185,7 @@ export function createDeviceStreamClient(
     panelClients = ids.map((id) => {
       const output = id === 1 ? panels.cover : panels.inner;
       return createDeviceStreamClient(
-        { ...target, ...(id === null ? {} : { panelId: id }), videoOnly: true },
+        { ...target, access, ...(id === null ? {} : { panelId: id }), videoOnly: true },
         {
           present(source, width, height) {
             if (id === null) {
@@ -1399,6 +1427,7 @@ export function createDeviceStreamClient(
   const stop = () => {
     if (stopped) return;
     stopped = true;
+    immediateReconnect = false;
     generation++;
     videoGeneration++;
     duoControl.clear();
@@ -1456,6 +1485,10 @@ export function createDeviceStreamClient(
     start,
     stop,
     setMjpegImage,
+    setAccess: (next) => {
+      access = next;
+      for (const panel of panelClients) panel.setAccess(next);
+    },
     controlDuo: duoControl.enqueue,
     sendRawTouch: (phase, x, y) => {
       if (platform === "ios") send(taggedJson(IOS_MSG_TOUCH, { type: phase, x, y }));

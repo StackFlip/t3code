@@ -28,6 +28,8 @@ import {
 const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const STREAM_IDLE_RESEND_MS = 5_000;
 const SSE_HEARTBEAT_MS = 10_000;
+const SOCKET_CACHE_TTL_MS = 2_000;
+const FOREGROUND_POLL_MS = 2_000;
 const DEFAULT_WIDTH = 390;
 const DEFAULT_HEIGHT = 844;
 
@@ -107,6 +109,22 @@ const HealthPayloadSchema = Schema.Struct({
 });
 const decodeHealthPayload = Schema.decodeUnknownOption(Schema.fromJsonString(HealthPayloadSchema));
 
+const ForegroundPayloadSchema = Schema.Struct({
+  bundleId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  bundle_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  pid: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  isReactNative: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+});
+const decodeForegroundPayload = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ForegroundPayloadSchema),
+);
+
+interface ForegroundState {
+  readonly bundleId: string;
+  readonly pid?: number;
+  readonly isReactNative?: boolean;
+}
+
 const WsTouchSchema = Schema.Struct({
   type: Schema.Literals(["begin", "move", "end"]),
   x: Schema.Number,
@@ -179,6 +197,8 @@ interface UpstreamInputChannel {
   ws: NodeNet.Socket | null;
   wsUnsupportedSocketPath: string | null;
   queue: Promise<void>;
+  pendingMove: { x: number; y: number } | null;
+  pendingMovePromise: Promise<boolean> | null;
 }
 
 const openUpstreamInputWs = (
@@ -345,15 +365,81 @@ export async function startXsimServeSimBridge(
   const screenSizes = new Map<string, { width: number; height: number; orientation: string }>();
   const activeCleanup = new Set<() => void>();
   const inputChannels = new Map<string, UpstreamInputChannel>();
+  const socketCache = new Map<string, { path: string; expiresAt: number }>();
+  const foregroundApps = new Map<string, ForegroundState>();
+  const appstateListeners = new Map<string, Set<(state: ForegroundState | null) => void>>();
 
-  const sendInputEventsOverChannel = async (
-    udid: string,
-    events: ReadonlyArray<XsimInputEvent>,
-  ): Promise<boolean> => {
-    if (events.length === 0) return true;
-    const sock = await options.resolveSocket(udid);
-    if (!sock) return false;
+  const invalidateCachedSocket = (udid: string): void => {
+    socketCache.delete(udid);
+  };
 
+  const resolveCachedSocket = async (udid: string): Promise<string | null> => {
+    const cached = socketCache.get(udid);
+    if (cached && cached.expiresAt > performance.now()) {
+      return cached.path;
+    }
+    const resolved = await options.resolveSocket(udid);
+    if (resolved) {
+      socketCache.set(udid, { path: resolved, expiresAt: performance.now() + SOCKET_CACHE_TTL_MS });
+    } else {
+      socketCache.delete(udid);
+    }
+    return resolved;
+  };
+
+  const setForeground = (udid: string, next: ForegroundState | null): void => {
+    const prev = foregroundApps.get(udid);
+    if (next === null) {
+      if (prev === undefined) return;
+      foregroundApps.delete(udid);
+    } else {
+      if (
+        prev !== undefined &&
+        prev.bundleId === next.bundleId &&
+        prev.pid === next.pid &&
+        prev.isReactNative === next.isReactNative
+      ) {
+        return;
+      }
+      foregroundApps.set(udid, next);
+    }
+    const listeners = appstateListeners.get(udid);
+    if (listeners) {
+      for (const listener of listeners) {
+        listener(next);
+      }
+    }
+  };
+
+  const probeForeground = async (udid: string): Promise<ForegroundState | null> => {
+    const sock = await resolveCachedSocket(udid);
+    if (!sock) return foregroundApps.get(udid) ?? null;
+    try {
+      const res = await xsimUnixRequest(sock, { path: "/foreground" });
+      if (res.status >= 200 && res.status < 300) {
+        const parsed = decodeJsonSync(decodeForegroundPayload, res.body.toString("utf8"));
+        const rawBundleId = parsed?.bundleId ?? parsed?.bundle_id ?? null;
+        const bundleId = typeof rawBundleId === "string" ? rawBundleId.trim() : "";
+        const next: ForegroundState | null = bundleId
+          ? {
+              bundleId,
+              ...(typeof parsed?.pid === "number" ? { pid: parsed.pid } : {}),
+              ...(typeof parsed?.isReactNative === "boolean"
+                ? { isReactNative: parsed.isReactNative }
+                : {}),
+            }
+          : null;
+        setForeground(udid, next);
+        return next;
+      }
+      if (res.status >= 500) invalidateCachedSocket(udid);
+    } catch {
+      invalidateCachedSocket(udid);
+    }
+    return foregroundApps.get(udid) ?? null;
+  };
+
+  const getOrCreateInputChannel = (udid: string): UpstreamInputChannel => {
     let channel = inputChannels.get(udid);
     if (!channel) {
       channel = {
@@ -361,9 +447,23 @@ export async function startXsimServeSimBridge(
         ws: null,
         wsUnsupportedSocketPath: null,
         queue: Promise.resolve(),
+        pendingMove: null,
+        pendingMovePromise: null,
       };
       inputChannels.set(udid, channel);
     }
+    return channel;
+  };
+
+  const sendInputEventsOverChannel = async (
+    udid: string,
+    events: ReadonlyArray<XsimInputEvent>,
+  ): Promise<boolean> => {
+    if (events.length === 0) return true;
+    const sock = await resolveCachedSocket(udid);
+    if (!sock) return false;
+
+    const channel = getOrCreateInputChannel(udid);
 
     if (channel.ws && channel.socketPath !== sock) {
       if (!channel.ws.destroyed) channel.ws.destroy();
@@ -410,18 +510,25 @@ export async function startXsimServeSimBridge(
         if (wrote) return true;
         if (channel.ws && !channel.ws.destroyed) channel.ws.destroy();
         channel.ws = null;
+        invalidateCachedSocket(udid);
       }
     }
 
     for (const event of events) {
       const payload = encodeXsimInputEvent(event);
-      const res = await xsimUnixRequest(sock, {
-        path: "/input",
-        method: "POST",
-        headers: { "content-type": "application/octet-stream" },
-        body: payload,
-      });
-      if (res.status >= 400) return false;
+      try {
+        const res = await xsimUnixRequest(sock, {
+          path: "/input",
+          method: "POST",
+          headers: { "content-type": "application/octet-stream" },
+          body: payload,
+        });
+        if (res.status >= 500) invalidateCachedSocket(udid);
+        if (res.status >= 400) return false;
+      } catch {
+        invalidateCachedSocket(udid);
+        return false;
+      }
     }
     return true;
   };
@@ -430,16 +537,27 @@ export async function startXsimServeSimBridge(
     udid: string,
     events: ReadonlyArray<XsimInputEvent>,
   ): Promise<boolean> => {
-    let channel = inputChannels.get(udid);
-    if (!channel) {
-      channel = {
-        socketPath: null,
-        ws: null,
-        wsUnsupportedSocketPath: null,
-        queue: Promise.resolve(),
-      };
-      inputChannels.set(udid, channel);
+    const channel = getOrCreateInputChannel(udid);
+    const single = events.length === 1 ? events[0] : undefined;
+    if (single?.kind === "touchMove") {
+      channel.pendingMove = { x: single.x, y: single.y };
+      if (!channel.pendingMovePromise) {
+        const run = channel.queue.then(async () => {
+          channel.pendingMovePromise = null;
+          const move = channel.pendingMove;
+          channel.pendingMove = null;
+          if (!move) return true;
+          return sendInputEventsOverChannel(udid, [{ kind: "touchMove", x: move.x, y: move.y }]);
+        });
+        channel.pendingMovePromise = run;
+        channel.queue = run.then(
+          () => undefined,
+          () => undefined,
+        );
+      }
+      return channel.pendingMovePromise;
     }
+
     const run = channel.queue.then(() => sendInputEventsOverChannel(udid, events));
     channel.queue = run.then(
       () => undefined,
@@ -451,7 +569,7 @@ export async function startXsimServeSimBridge(
   const getScreenInfo = async (
     udid: string,
   ): Promise<{ width: number; height: number; orientation: string; connected: boolean }> => {
-    const sock = await options.resolveSocket(udid);
+    const sock = await resolveCachedSocket(udid);
     if (!sock) {
       const cached = screenSizes.get(udid);
       return {
@@ -473,7 +591,9 @@ export async function startXsimServeSimBridge(
         screenSizes.set(udid, info);
         return { ...info, connected: true };
       }
+      if (health.status >= 500) invalidateCachedSocket(udid);
     } catch {
+      invalidateCachedSocket(udid);
       // Fallback to cached or default screen geometry if health probe races boot teardown.
     }
     const cached = screenSizes.get(udid);
@@ -507,39 +627,40 @@ export async function startXsimServeSimBridge(
       if (!msg) return;
       const kind =
         msg.type === "begin" ? "touchDown" : msg.type === "move" ? "touchMove" : "touchUp";
-      await sendInputEvents(udid, [{ kind, x: msg.x, y: msg.y }]);
+      void sendInputEvents(udid, [{ kind, x: msg.x, y: msg.y }]).catch(() => undefined);
       return;
     }
     if (tag === IOS_MSG_BUTTON) {
       const msg = decodeJsonSync(decodeWsButton, jsonText);
       if (!msg) return;
       if (msg.button === "home") {
-        await sendInputEvents(udid, [{ kind: "home" }]);
+        void sendInputEvents(udid, [{ kind: "home" }]).catch(() => undefined);
         return;
       }
       if (msg.button === "app_switcher") {
-        await sendInputEvents(udid, [{ kind: "home" }, { kind: "home" }]);
+        void sendInputEvents(udid, [{ kind: "home" }, { kind: "home" }]).catch(() => undefined);
         return;
       }
       if (msg.button === "lock") {
-        await sendInputEvents(udid, [
+        void sendInputEvents(udid, [
           { kind: "hardwareButtonTap", button: XSIM_HARDWARE_BUTTON.lock },
-        ]);
+        ]).catch(() => undefined);
       }
       return;
     }
     if (tag === IOS_MSG_KEY) {
       const msg = decodeJsonSync(decodeWsKey, jsonText);
       if (!msg) return;
-      await sendInputEvents(udid, [
+      void sendInputEvents(udid, [
         { kind: "keyPress", usage: msg.usage, pressed: msg.type === "down" },
-      ]);
+      ]).catch(() => undefined);
       return;
     }
     if (tag === IOS_MSG_ORIENTATION) {
       const msg = decodeJsonSync(decodeWsOrientation, jsonText);
       if (!msg) return;
-      const sock = await options.resolveSocket(udid);
+      await getOrCreateInputChannel(udid).queue;
+      const sock = await resolveCachedSocket(udid);
       if (!sock) return;
       const nextOrientation = toXsimOrientation(msg.orientation);
       await xsimUnixRequest(sock, {
@@ -547,7 +668,9 @@ export async function startXsimServeSimBridge(
         method: "POST",
         headers: { "content-type": "text/plain" },
         body: nextOrientation,
-      }).catch(() => undefined);
+      }).catch(() => {
+        invalidateCachedSocket(udid);
+      });
     }
   };
 
@@ -630,6 +753,9 @@ export async function startXsimServeSimBridge(
           };
         }
         const result = await options.runSimctl(["launch", udid, bundleId], 20_000);
+        if (result.code === 0) {
+          setForeground(udid, { bundleId });
+        }
         return {
           status: 200,
           exitCode: result.code,
@@ -1001,17 +1127,64 @@ export async function startXsimServeSimBridge(
           pathname === "/vendor/serve-sim/api/event-log/events") &&
         req.method === "GET"
       ) {
+        const isAppState = pathname === "/vendor/serve-sim/appstate";
+        const udid = isAppState ? (reqUrl.searchParams.get("device")?.trim() ?? "") : "";
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-store, no-transform",
           connection: "keep-alive",
         });
         res.write(": connected\n\n");
+
+        let lastSentPayload: string | null = null;
+        const sendAppState = (state: ForegroundState | null) => {
+          if (res.destroyed) return;
+          const payload = JSON.stringify(
+            state
+              ? {
+                  bundleId: state.bundleId,
+                  ...(state.pid !== undefined ? { pid: state.pid } : {}),
+                  ...(state.isReactNative !== undefined
+                    ? { isReactNative: state.isReactNative }
+                    : {}),
+                }
+              : { bundleId: null },
+          );
+          if (payload === lastSentPayload) return;
+          lastSentPayload = payload;
+          res.write(`data: ${payload}\n\n`);
+        };
+
+        let removeListener: (() => void) | null = null;
+        let pollTimer: ReturnType<typeof setInterval> | null = null;
+        if (isAppState && udid) {
+          let listeners = appstateListeners.get(udid);
+          if (!listeners) {
+            listeners = new Set();
+            appstateListeners.set(udid, listeners);
+          }
+          listeners.add(sendAppState);
+          removeListener = () => {
+            listeners?.delete(sendAppState);
+            if (listeners && listeners.size === 0) {
+              appstateListeners.delete(udid);
+            }
+          };
+          const current = foregroundApps.get(udid);
+          if (current) sendAppState(current);
+          void probeForeground(udid);
+          pollTimer = setInterval(() => {
+            void probeForeground(udid);
+          }, FOREGROUND_POLL_MS);
+        }
+
         const timer = setInterval(() => {
           if (!res.destroyed) res.write(": keepalive\n\n");
         }, SSE_HEARTBEAT_MS);
         const cleanup = () => {
           clearInterval(timer);
+          if (pollTimer) clearInterval(pollTimer);
+          removeListener?.();
           activeCleanup.delete(cleanup);
           if (!res.destroyed) res.end();
         };
@@ -1061,22 +1234,49 @@ export async function startXsimServeSimBridge(
           return;
         }
 
-        const sock = await options.resolveSocket(udid);
+        const sock = await resolveCachedSocket(udid);
         if (!sock) {
           sendJson(res, 503, { ok: false, error: `No serve.sock found for ${udid}` });
           return;
         }
 
-        if (
-          (suffix === "health" || suffix === "config" || suffix === "foreground") &&
-          req.method === "GET"
-        ) {
+        if (suffix === "keyframe" && req.method === "POST") {
+          try {
+            const upstreamRes = await xsimUnixRequest(sock, {
+              path: "/control/keyframe",
+              method: "POST",
+            });
+            if (upstreamRes.status >= 500) invalidateCachedSocket(udid);
+            const ok = upstreamRes.status >= 200 && upstreamRes.status < 300;
+            sendJson(res, ok ? 200 : upstreamRes.status, { ok });
+          } catch (cause) {
+            invalidateCachedSocket(udid);
+            sendJson(res, 503, { ok: false, error: (cause as Error).message });
+          }
+          return;
+        }
+
+        if ((suffix === "health" || suffix === "config") && req.method === "GET") {
           const info = await getScreenInfo(udid);
           sendJson(res, 200, {
             ok: true,
             width: info.width,
             height: info.height,
             orientation: info.orientation,
+          });
+          return;
+        }
+
+        if (suffix === "foreground" && req.method === "GET") {
+          const [info, fg] = await Promise.all([getScreenInfo(udid), probeForeground(udid)]);
+          sendJson(res, 200, {
+            ok: true,
+            width: info.width,
+            height: info.height,
+            orientation: info.orientation,
+            bundleId: fg?.bundleId ?? null,
+            ...(fg?.pid !== undefined ? { pid: fg.pid } : {}),
+            ...(fg?.isReactNative !== undefined ? { isReactNative: fg.isReactNative } : {}),
           });
           return;
         }
@@ -1187,10 +1387,11 @@ export async function startXsimServeSimBridge(
           let cachedSps: Buffer | null = null;
           let cachedPps: Buffer | null = null;
           let lastDescription: Buffer | null = null;
+          let droppingUntilKeyframe = false;
 
           upstreamReq = xsimUnixStream(
             sock,
-            "/stream.xsf0?codec=h264",
+            "/stream.xsf0?codec=h264&fps=60",
             (upRes) => {
               if (closed) {
                 upRes.destroy();
@@ -1203,7 +1404,7 @@ export async function startXsimServeSimBridge(
               }
               upstreamRes = upRes;
               resendTimer = setInterval(() => {
-                if (closed || !hasSentFrame || res.destroyed) return;
+                if (closed || !hasSentFrame || res.destroyed || res.writableNeedDrain) return;
                 res.write(AVCC_KEEPALIVE_PACKET);
               }, STREAM_IDLE_RESEND_MS);
 
@@ -1214,7 +1415,9 @@ export async function startXsimServeSimBridge(
                   if (frame.codec === XSIM_XSF0_CODEC_MJPEG) {
                     lastFrame = frame.payload;
                     hasSentFrame = true;
-                    res.write(encodeAvccEnvelope(AVCC_TAG_SEED, frame.payload));
+                    if (!res.writableNeedDrain) {
+                      res.write(encodeAvccEnvelope(AVCC_TAG_SEED, frame.payload));
+                    }
                     return;
                   }
                   if (frame.codec === XSIM_XSF0_CODEC_H264) {
@@ -1230,6 +1433,13 @@ export async function startXsimServeSimBridge(
                     }
                     if (lastDescription && parts.samplePayload.byteLength > 0) {
                       if (!hasSentFrame && !parts.isKeyframe) return;
+                      if (droppingUntilKeyframe) {
+                        if (!parts.isKeyframe || res.writableNeedDrain) return;
+                        droppingUntilKeyframe = false;
+                      } else if (!parts.isKeyframe && res.writableNeedDrain) {
+                        droppingUntilKeyframe = true;
+                        return;
+                      }
                       hasSentFrame = true;
                       res.write(
                         encodeAvccEnvelope(
@@ -1270,22 +1480,28 @@ export async function startXsimServeSimBridge(
           sendJson(res, 400, { ok: false, error: "Missing device query param" });
           return;
         }
-        const sock = await options.resolveSocket(udid);
+        const sock = await resolveCachedSocket(udid);
         if (!sock) {
           sendJson(res, 503, { ok: false, error: `No serve.sock found for ${udid}` });
           return;
         }
-        const png = await xsimUnixRequest(sock, { path: "/screenshot.png" });
-        if (png.status !== 200) {
-          sendJson(res, 503, { ok: false, error: `Screenshot failed (${png.status})` });
-          return;
+        try {
+          const png = await xsimUnixRequest(sock, { path: "/screenshot.png" });
+          if (png.status >= 500) invalidateCachedSocket(udid);
+          if (png.status !== 200) {
+            sendJson(res, 503, { ok: false, error: `Screenshot failed (${png.status})` });
+            return;
+          }
+          res.writeHead(200, {
+            "content-type": "image/png",
+            "content-length": png.body.byteLength,
+            "cache-control": "no-store, no-transform",
+          });
+          res.end(png.body);
+        } catch (cause) {
+          invalidateCachedSocket(udid);
+          sendJson(res, 503, { ok: false, error: (cause as Error).message });
         }
-        res.writeHead(200, {
-          "content-type": "image/png",
-          "content-length": png.body.byteLength,
-          "cache-control": "no-store, no-transform",
-        });
-        res.end(png.body);
         return;
       }
 
@@ -1443,6 +1659,9 @@ export async function startXsimServeSimBridge(
         channel.ws = null;
       }
       inputChannels.clear();
+      socketCache.clear();
+      foregroundApps.clear();
+      appstateListeners.clear();
       for (const cleanup of Array.from(activeCleanup)) cleanup();
       server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));

@@ -418,11 +418,18 @@ export const DeviceForegroundApp = Schema.Struct({
 });
 export type DeviceForegroundApp = typeof DeviceForegroundApp.Type;
 
+export const DeviceCapabilities = Schema.Struct({
+  axSettings: Schema.Boolean,
+  notificationsPermission: Schema.Boolean,
+});
+export type DeviceCapabilities = typeof DeviceCapabilities.Type;
+
 export const DeviceDetail = Schema.Struct({
   hostId: DeviceHostId,
   deviceId: DeviceId,
   settings: DeviceSettings,
   foregroundApp: Schema.NullOr(DeviceForegroundApp),
+  capabilities: Schema.optional(DeviceCapabilities),
   readAt: Schema.String,
 });
 export type DeviceDetail = typeof DeviceDetail.Type;

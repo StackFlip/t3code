@@ -339,6 +339,225 @@ describe("XsimServeSimBridge", () => {
   );
 
   it.effect(
+    "caches resolveSocket, exposes keyframe/foreground routes, streams /appstate SSE, and coalesces touch moves",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const dir = yield* withTempDir("t3-xsim-bridge-features-");
+          const socketPath = NodePath.join(dir, "serve.sock");
+          const udid = "IOS-SIM-CACHE";
+          let resolveSocketCount = 0;
+          let keyframeCalls = 0;
+          let upstreamForeground: {
+            bundleId: string | null;
+            pid?: number;
+            isReactNative?: boolean;
+          } = {
+            bundleId: "com.example.First",
+            pid: 101,
+            isReactNative: true,
+          };
+          const receivedInputs: Array<Buffer> = [];
+          let resolveFirstInputSeen!: () => void;
+          const firstInputSeen = new Promise<void>((r) => {
+            resolveFirstInputSeen = r;
+          });
+          let releaseFirstInput!: () => void;
+          const firstInputRelease = new Promise<void>((r) => {
+            releaseFirstInput = r;
+          });
+          let resolveTouchEndSeen!: () => void;
+          const touchEndSeen = new Promise<void>((r) => {
+            resolveTouchEndSeen = r;
+          });
+
+          const sockServer = NodeHttp.createServer((req, res) => {
+            const chunks: Array<Buffer> = [];
+            req.on("data", (c: Buffer) => chunks.push(c));
+            req.on("end", () => {
+              if (req.url === "/health") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(
+                  JSON.stringify({ ok: true, width: 390, height: 844, orientation: "portrait" }),
+                );
+                return;
+              }
+              if (req.url === "/foreground") {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify(upstreamForeground));
+                return;
+              }
+              if (req.url === "/control/keyframe" && req.method === "POST") {
+                keyframeCalls += 1;
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end('{"ok":true}');
+                return;
+              }
+              if (req.url === "/input" && req.method === "POST") {
+                const pkt = Buffer.concat(chunks);
+                receivedInputs.push(pkt);
+                if (receivedInputs.length === 1) {
+                  resolveFirstInputSeen();
+                  void firstInputRelease.then(() => {
+                    res.writeHead(200);
+                    res.end("ok");
+                  });
+                  return;
+                }
+                if (pkt[0] === 3) resolveTouchEndSeen();
+                res.writeHead(200);
+                res.end("ok");
+                return;
+              }
+              res.writeHead(404);
+              res.end();
+            });
+          });
+
+          yield* Effect.acquireRelease(
+            Effect.promise(
+              () =>
+                new Promise<void>((resolve) => {
+                  sockServer.listen(socketPath, () => resolve());
+                }),
+            ),
+            () =>
+              Effect.promise(
+                () => new Promise<void>((resolve) => sockServer.close(() => resolve())),
+              ),
+          );
+
+          const bridge = yield* Effect.acquireRelease(
+            Effect.promise(() =>
+              startXsimServeSimBridge({
+                listSimulators: async () => [],
+                resolveSocket: async (requested) => {
+                  resolveSocketCount += 1;
+                  return requested === udid ? socketPath : null;
+                },
+                runSimctl: async () => ({ stdout: "", stderr: "", code: 0 }),
+                fetchAx: async () => [],
+              }),
+            ),
+            (handle) => Effect.promise(() => handle.stop()),
+          );
+
+          const auth = { authorization: `Bearer ${bridge.token}` };
+          const h1 = yield* Effect.promise(() =>
+            fetch(`${bridge.origin}/vendor/serve-sim/helper/${udid}/health`, { headers: auth }),
+          );
+          assert.equal(h1.status, 200);
+          const fgRes = yield* Effect.promise(() =>
+            fetch(`${bridge.origin}/vendor/serve-sim/helper/${udid}/foreground`, { headers: auth }),
+          );
+          assert.equal(fgRes.status, 200);
+          assert.include(
+            yield* Effect.promise(() => fgRes.text()),
+            '"bundleId":"com.example.First"',
+          );
+          assert.equal(resolveSocketCount, 1);
+
+          const kfRes = yield* Effect.promise(() =>
+            fetch(`${bridge.origin}/vendor/serve-sim/helper/${udid}/keyframe`, {
+              method: "POST",
+              headers: auth,
+            }),
+          );
+          assert.equal(kfRes.status, 200);
+          assert.equal(keyframeCalls, 1);
+
+          const sseController = new AbortController();
+          const sseRes = yield* Effect.promise(() =>
+            fetch(`${bridge.origin}/vendor/serve-sim/appstate?device=${udid}`, {
+              headers: auth,
+              signal: sseController.signal,
+            }),
+          );
+          assert.equal(sseRes.status, 200);
+          const sseReader = sseRes.body!.getReader();
+          const sseDecoder = new TextDecoder();
+          const sseText = yield* Effect.promise(async () => {
+            let acc = "";
+            for (let i = 0; i < 6; i += 1) {
+              const chunk = await sseReader.read();
+              if (chunk.done) break;
+              acc += sseDecoder.decode(chunk.value, { stream: true });
+              if (acc.includes("com.example.First")) break;
+            }
+            sseController.abort();
+            return acc;
+          });
+          assert.include(sseText, '"bundleId":"com.example.First"');
+          upstreamForeground = { bundleId: "com.example.Second", pid: 202 };
+
+          // Burst several touch moves behind a down event, followed by up, over WS.
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const req = NodeHttp.request(
+                  `${bridge.origin}/vendor/serve-sim/helper/ws?device=${udid}`,
+                  {
+                    headers: {
+                      authorization: `Bearer ${bridge.token}`,
+                      connection: "Upgrade",
+                      upgrade: "websocket",
+                      "sec-websocket-version": "13",
+                      "sec-websocket-key": NodeCrypto.randomBytes(16).toString("base64"),
+                    },
+                  },
+                );
+                req.on("error", reject);
+                req.on("upgrade", (_res, socket) => {
+                  const sendTouch = (type: "begin" | "move" | "end", x: number, y: number) => {
+                    socket.write(
+                      encodeMaskedClientFrame(
+                        Buffer.concat([
+                          Buffer.from([0x03]),
+                          Buffer.from(JSON.stringify({ type, x, y })),
+                        ]),
+                      ),
+                    );
+                  };
+                  const pongFrame = Buffer.from([0x8a, 0x04, 0x50, 0x4f, 0x4e, 0x47]);
+                  const pingFrame = Buffer.from([0x89, 0x84, 0, 0, 0, 0, 0x50, 0x4f, 0x4e, 0x47]);
+                  let rx = Buffer.alloc(0);
+                  let phase = 0;
+                  socket.on("data", (chunk: Buffer) => {
+                    rx = Buffer.concat([rx, chunk]);
+                    if (phase === 1 && rx.includes(pongFrame)) {
+                      phase = 2;
+                      releaseFirstInput();
+                      void touchEndSeen.then(() => {
+                        socket.end();
+                        resolve();
+                      });
+                    }
+                  });
+                  socket.on("error", reject);
+                  sendTouch("begin", 0.1, 0.1);
+                  void firstInputSeen.then(() => {
+                    phase = 1;
+                    sendTouch("move", 0.2, 0.2);
+                    sendTouch("move", 0.3, 0.3);
+                    sendTouch("move", 0.9, 0.9);
+                    sendTouch("end", 0.9, 0.9);
+                    socket.write(pingFrame);
+                  });
+                });
+                req.end();
+              }),
+          );
+
+          assert.equal(receivedInputs[0]?.[0], 1);
+          assert.equal(receivedInputs.at(-1)?.[0], 3);
+          const moves = receivedInputs.filter((pkt) => pkt[0] === 2);
+          assert.isBelow(moves.length, 3);
+          assert.equal(moves.at(-1)?.readUInt16BE(2), 9000);
+        }),
+      ),
+  );
+
+  it.effect(
     "streams H.264 XSF0 into AVCC envelopes and forwards touch input over a single persistent /ws socket",
     () =>
       Effect.scoped(
@@ -390,7 +609,7 @@ describe("XsimServeSimBridge", () => {
                 );
                 return;
               }
-              if (req.url === "/stream.xsf0?codec=h264") {
+              if (req.url === "/stream.xsf0?codec=h264&fps=60") {
                 res.writeHead(200, { "content-type": "application/octet-stream" });
                 res.write(buildXsf0(1n, keyPayload));
                 res.write(buildXsf0(2n, deltaPayload));

@@ -200,6 +200,40 @@ describe("XsimRuntime", () => {
       assert.equal(ax.length, 1);
       assert.equal(ax[0]?.AXLabel, "Sign In");
       assert.equal(ax[0]?.frame.width, 100);
+
+      const snapshotAx = yield* parseSimctlAxJson(
+        JSON.stringify({
+          screen_width_px: 1170,
+          screen_height_px: 2532,
+          scale: 3,
+          nodes: [
+            {
+              role: "Button",
+              label: "Play",
+              identifier: "play-btn",
+              bounds_pt: { x: 12, y: 34, width: 100, height: 44 },
+            },
+            {
+              role: "StaticText",
+              title: "Subtitle",
+              ref_id: "subtitle-ref",
+              bounds_px: { x: 60, y: 120, width: 300, height: 90 },
+            },
+          ],
+        }),
+      );
+      assert.equal(snapshotAx.length, 1);
+      assert.equal(snapshotAx[0]?.type, "Application");
+      assert.deepEqual(snapshotAx[0]?.frame, { x: 0, y: 0, width: 390, height: 844 });
+      assert.equal(snapshotAx[0]?.children.length, 2);
+      assert.equal(snapshotAx[0]?.children[0]?.type, "Button");
+      assert.equal(snapshotAx[0]?.children[0]?.AXLabel, "Play");
+      assert.equal(snapshotAx[0]?.children[0]?.AXUniqueId, "play-btn");
+      assert.deepEqual(snapshotAx[0]?.children[0]?.frame, { x: 12, y: 34, width: 100, height: 44 });
+      assert.equal(snapshotAx[0]?.children[1]?.type, "StaticText");
+      assert.equal(snapshotAx[0]?.children[1]?.AXLabel, "Subtitle");
+      assert.equal(snapshotAx[0]?.children[1]?.AXUniqueId, "subtitle-ref");
+      assert.deepEqual(snapshotAx[0]?.children[1]?.frame, { x: 20, y: 40, width: 100, height: 30 });
     }),
   );
 

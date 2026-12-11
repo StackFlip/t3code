@@ -313,3 +313,16 @@ it.each([
   expect(await response.text()).not.toContain("private credential diagnostic");
   expect(requests).toEqual([]);
 });
+
+it("allows a viewer with read scope to POST /vendor/serve-sim/helper/<id>/keyframe and rejects GET", async () => {
+  const path = "http://t3.test/api/device-hub/vendor/serve-sim/helper/udid-1/keyframe";
+  const viewer = fixture([AuthOrchestrationReadScope]);
+  const rejectedGet = await viewer.handler(new Request(path, { method: "GET" }));
+  expect(rejectedGet.status).toBe(405);
+  expect(viewer.requests).toEqual([]);
+
+  const allowed = await viewer.handler(new Request(path, { method: "POST" }));
+  expect(allowed.status).toBe(200);
+  await allowed.text();
+  expect(viewer.requests).toEqual(["http://hub.test/vendor/serve-sim/helper/udid-1/keyframe"]);
+});

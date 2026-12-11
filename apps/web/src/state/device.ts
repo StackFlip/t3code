@@ -60,6 +60,8 @@ export function useDeviceState(environmentId: EnvironmentId | null): {
   };
 }
 
+const DEVICE_HUB_TICKET_RENEW_MS = 4 * 60_000;
+
 const deviceHubAccessAtom = Atom.family((environmentId: EnvironmentId) =>
   connectionAtomRuntime
     .atom((get) => {
@@ -67,6 +69,10 @@ const deviceHubAccessAtom = Atom.family((environmentId: EnvironmentId) =>
         get(environmentSession.preparedConnectionValueAtom(environmentId)),
       );
       if (prepared === null) return Effect.never;
+      if (prepared.httpAuthorization !== null) {
+        const timer = setTimeout(() => get.refreshSelf(), DEVICE_HUB_TICKET_RENEW_MS);
+        get.addFinalizer(() => clearTimeout(timer));
+      }
       return resolveDeviceHubAccess({ prepared, hubBasePath: EMPTY_DEVICE_STATE.hubBasePath });
     })
     .pipe(Atom.setIdleTTL(60_000), Atom.withLabel(`device-hub-access:${environmentId}`)),

@@ -92,6 +92,21 @@ describe("runDeviceAction", () => {
         expect(calls.at(-1)?.args.at(-1)).toBe(expected);
       }),
   );
+
+  it.effect("reports Linux capabilities accurately when serve-sim helpers are null", () =>
+    Effect.gen(function* () {
+      const { ready } = makeReady(() => ({ stdout: "light\n" }));
+      const linuxReady: DeviceHostReady = {
+        ...ready,
+        helpers: { serveSimAxSettings: null, serveSimCli: null },
+      };
+      const detail = yield* readDeviceDetail(linuxReady, "ios", "IOS-UDID-1");
+      expect(detail.capabilities).toEqual({
+        axSettings: false,
+        notificationsPermission: false,
+      });
+    }),
+  );
 });
 
 describe("readDeviceDetail", () => {

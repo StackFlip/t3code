@@ -682,3 +682,171 @@ describe("WebRTC device streams", () => {
     client.stop();
   });
 });
+
+describe("AVCC queue pressure, keyframe recovery, and ticket rotation", () => {
+  const buildAvccPacket = (tag: number, payload: Uint8Array) => {
+    const out = new Uint8Array(5 + payload.byteLength);
+    const view = new DataView(out.buffer);
+    view.setUint32(0, 1 + payload.byteLength);
+    out[4] = tag;
+    out.set(payload, 5);
+    return out;
+  };
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("drops deltas & requests throttled keyframes on soft queue pressure without aborting, and fast-reconnects on hard overflow", async () => {
+    vi.useFakeTimers();
+    class Socket {
+      static OPEN = 1;
+      readyState = 1;
+      binaryType = "";
+      onopen: (() => void) | null = null;
+      onmessage: ((event: { data: ArrayBuffer | string }) => void) | null = null;
+      onclose: ((event: { code: number; reason: string }) => void) | null = null;
+      send = vi.fn();
+      close = vi.fn();
+      readonly url: string;
+      constructor(url: string) {
+        this.url = url;
+      }
+    }
+    vi.stubGlobal("WebSocket", Socket);
+
+    const decoders: Array<{
+      state: string;
+      decodeQueueSize: number;
+      decode: ReturnType<typeof vi.fn>;
+      close: () => void;
+    }> = [];
+    class Decoder {
+      static isConfigSupported = vi.fn(async () => ({ supported: true }));
+      state = "unconfigured";
+      decodeQueueSize = 0;
+      decode = vi.fn();
+      configure() {
+        this.state = "configured";
+      }
+      reset() {
+        this.state = "unconfigured";
+        this.decodeQueueSize = 0;
+      }
+      close() {
+        this.state = "closed";
+      }
+      constructor() {
+        decoders.push(this);
+      }
+    }
+    class Chunk {
+      readonly init: { type: string; timestamp: number; data: Uint8Array };
+      constructor(init: { type: string; timestamp: number; data: Uint8Array }) {
+        this.init = init;
+      }
+    }
+    vi.stubGlobal("VideoDecoder", Decoder);
+    vi.stubGlobal("EncodedVideoChunk", Chunk);
+
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const fetch = vi.fn((url: string, init?: RequestInit) => {
+      if (url.includes("/api?"))
+        return Promise.resolve(Response.json({ stream: { transport: "http" } }));
+      if (url.includes("/stream.mjpeg") || url.includes("/keyframe")) {
+        return Promise.resolve(new Response('{"ok":true}', { status: 200 }));
+      }
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          controllers.push(c);
+          init?.signal?.addEventListener("abort", () => {
+            try {
+              c.error(new DOMException("Aborted", "AbortError"));
+            } catch {}
+          });
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 200 }));
+    });
+    vi.stubGlobal("fetch", fetch);
+
+    const events = {
+      onStatus: vi.fn(),
+      onScreen: vi.fn(),
+      onUnauthorized: vi.fn(),
+      onMjpegFallback: vi.fn(),
+      onCanvasVideo: vi.fn(),
+      onInputConnected: vi.fn(),
+    };
+    const client = createDeviceStreamClient(
+      {
+        platform: "ios",
+        deviceId: "session-1",
+        access: {
+          httpBase: "https://test/api/device-hub",
+          wsBase: "wss://test/api/device-hub",
+          credentials: false,
+          query: { wsTicket: "t1", hostId: "eas" },
+        },
+      },
+      { present: vi.fn(() => true) },
+      events,
+    );
+
+    client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controllers).toHaveLength(1);
+
+    // Send AVC decoder configuration (sps=0x67, pps=0x68).
+    const desc = new Uint8Array([
+      1, 0x64, 0x00, 0x1f, 0xff, 0xe1, 0, 2, 0x67, 0x64, 1, 0, 2, 0x68, 0xee,
+    ]);
+    controllers[0]!.enqueue(buildAvccPacket(0x01, desc));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(decoders[0]?.state).toBe("configured");
+
+    // Soft queue overflow (30 > 24, <= 64): initial keyframe decodes; deltas skip and POST throttled keyframe.
+    decoders[0]!.decodeQueueSize = 30;
+    controllers[0]!.enqueue(buildAvccPacket(0x02, new Uint8Array([1, 2, 3])));
+    controllers[0]!.enqueue(buildAvccPacket(0x03, new Uint8Array([4, 5, 6])));
+    controllers[0]!.enqueue(buildAvccPacket(0x03, new Uint8Array([7, 8, 9])));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(decoders[0]!.decode).toHaveBeenCalledTimes(1);
+    const keyframeCalls1 = fetch.mock.calls.filter(([url]) => url.includes("/keyframe"));
+    expect(keyframeCalls1).toHaveLength(1);
+    expect(keyframeCalls1[0]?.[0]).toContain("wsTicket=t1");
+    expect(controllers).toHaveLength(1);
+
+    // Rotate hub ticket in place without stopping stream, then verify recovery keyframe + hard overflow.
+    client.setAccess({
+      httpBase: "https://test/api/device-hub",
+      wsBase: "wss://test/api/device-hub",
+      credentials: false,
+      query: { wsTicket: "t2", hostId: "eas" },
+    });
+    decoders[0]!.decodeQueueSize = 10;
+    controllers[0]!.enqueue(buildAvccPacket(0x02, new Uint8Array([10, 11])));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(decoders[0]!.decode).toHaveBeenCalledTimes(2);
+
+    // Soft overflow again uses rotated wsTicket=t2 on POST /keyframe.
+    decoders[0]!.decodeQueueSize = 30;
+    controllers[0]!.enqueue(buildAvccPacket(0x03, new Uint8Array([12, 13])));
+    await vi.advanceTimersByTimeAsync(0);
+    const keyframeCalls2 = fetch.mock.calls.filter(([url]) => url.includes("/keyframe"));
+    expect(keyframeCalls2).toHaveLength(2);
+    expect(keyframeCalls2[1]?.[0]).toContain("wsTicket=t2");
+
+    // Hard overflow (65 > 64) aborts current stream and reconnects immediately (0 ms delay) with t2.
+    decoders[0]!.decodeQueueSize = 65;
+    controllers[0]!.enqueue(buildAvccPacket(0x03, new Uint8Array([14, 15])));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controllers).toHaveLength(2);
+    const streamCalls = fetch.mock.calls.filter(([url]) => url.includes("/stream.avcc"));
+    expect(streamCalls[1]?.[0]).toContain("wsTicket=t2");
+
+    client.stop();
+  });
+});

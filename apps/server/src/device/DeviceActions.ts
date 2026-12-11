@@ -2,6 +2,7 @@
 import {
   type DeviceActionInput,
   type DeviceActionType,
+  type DeviceCapabilities,
   type DeviceForegroundApp,
   DeviceOperationError,
   DeviceActionUnavailableError,
@@ -471,7 +472,11 @@ export const readDeviceDetail = Effect.fn("DeviceActions.readDetail")(function* 
   ready: DeviceHostReady,
   platform: DevicePlatform,
   deviceId: string,
-): Effect.fn.Return<{ settings: DeviceSettings; foregroundApp: DeviceForegroundApp | null }> {
+): Effect.fn.Return<{
+  settings: DeviceSettings;
+  foregroundApp: DeviceForegroundApp | null;
+  capabilities?: DeviceCapabilities;
+}> {
   return platform === "ios"
     ? yield* readIos(ready, deviceId)
     : yield* readAndroid(ready.run, deviceId);
@@ -527,7 +532,14 @@ const readIos = Effect.fn("DeviceActions.readIos")(function* (
         }
       : {}),
   };
-  return { settings, foregroundApp: null };
+  return {
+    settings,
+    foregroundApp: null,
+    capabilities: {
+      axSettings: ready.helpers.serveSimAxSettings !== null,
+      notificationsPermission: ready.helpers.serveSimCli !== null,
+    },
+  };
 });
 
 const isColorFilter = (value: unknown): value is DeviceSettings["colorFilter"] & string =>

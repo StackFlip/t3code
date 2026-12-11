@@ -95,6 +95,12 @@ export function DeviceToolsPanel(props: {
   const { detail, pending, error, foregroundApp, disabled, act } = controls;
   const settings = detail?.settings;
   const isIos = device.platform === "ios";
+  const supportsAxSettings = !isIos || detail?.capabilities?.axSettings !== false;
+  const supportsNotificationsPermission =
+    !isIos || detail?.capabilities?.notificationsPermission !== false;
+  const iosPermissions = supportsNotificationsPermission
+    ? IOS_PERMISSIONS
+    : IOS_PERMISSIONS.filter((permission) => permission.value !== "notifications");
   const gt = useGT();
 
   return (
@@ -202,37 +208,39 @@ export function DeviceToolsPanel(props: {
             />
           </Row>
           {isIos ? (
-            <>
-              <Row label="Liquid Glass">
-                <ToggleGroup
-                  aria-label="Liquid Glass"
-                  value={settings?.liquidGlass ? [settings.liquidGlass] : []}
-                  disabled={disabled || settings?.liquidGlass === undefined}
-                  onValueChange={(value) => {
-                    const next = value[0];
-                    if (next === "clear" || next === "tinted") {
-                      void act({ type: "setLiquidGlass", value: next });
-                    }
-                  }}
-                >
-                  <Toggle value="clear">
-                    <T context="Liquid Glass style">Clear</T>
-                  </Toggle>
-                  <Toggle value="tinted">
-                    <T context="Liquid Glass style">Tinted</T>
-                  </Toggle>
-                </ToggleGroup>
-              </Row>
-              <Row label={gt`Color filter`}>
-                <ChoiceSelect
-                  ariaLabel={gt`Color filter`}
-                  value={settings?.colorFilter ?? null}
-                  options={COLOR_FILTERS}
-                  disabled={disabled}
-                  onChange={(value) => act({ type: "setColorFilter", value })}
-                />
-              </Row>
-            </>
+            supportsAxSettings ? (
+              <>
+                <Row label="Liquid Glass">
+                  <ToggleGroup
+                    aria-label="Liquid Glass"
+                    value={settings?.liquidGlass ? [settings.liquidGlass] : []}
+                    disabled={disabled || settings?.liquidGlass === undefined}
+                    onValueChange={(value) => {
+                      const next = value[0];
+                      if (next === "clear" || next === "tinted") {
+                        void act({ type: "setLiquidGlass", value: next });
+                      }
+                    }}
+                  >
+                    <Toggle value="clear">
+                      <T context="Liquid Glass style">Clear</T>
+                    </Toggle>
+                    <Toggle value="tinted">
+                      <T context="Liquid Glass style">Tinted</T>
+                    </Toggle>
+                  </ToggleGroup>
+                </Row>
+                <Row label={gt`Color filter`}>
+                  <ChoiceSelect
+                    ariaLabel={gt`Color filter`}
+                    value={settings?.colorFilter ?? null}
+                    options={COLOR_FILTERS}
+                    disabled={disabled}
+                    onChange={(value) => act({ type: "setColorFilter", value })}
+                  />
+                </Row>
+              </>
+            ) : null
           ) : (
             <Row label={gt`Orientation`}>
               <ChoiceSelect
@@ -245,12 +253,14 @@ export function DeviceToolsPanel(props: {
               />
             </Row>
           )}
-          <SwitchRow
-            label={gt`Reduce Motion`}
-            checked={settings?.reduceMotion}
-            disabled={disabled}
-            onChange={(value) => act({ type: "setToggle", setting: "reduceMotion", value })}
-          />
+          {!isIos || supportsAxSettings ? (
+            <SwitchRow
+              label={gt`Reduce Motion`}
+              checked={settings?.reduceMotion}
+              disabled={disabled}
+              onChange={(value) => act({ type: "setToggle", setting: "reduceMotion", value })}
+            />
+          ) : null}
           {isIos ? (
             <>
               <SwitchRow
@@ -259,26 +269,30 @@ export function DeviceToolsPanel(props: {
                 disabled={disabled}
                 onChange={(value) => act({ type: "setToggle", setting: "increaseContrast", value })}
               />
-              <SwitchRow
-                label={gt`Reduce Transparency`}
-                checked={settings?.reduceTransparency}
-                disabled={disabled}
-                onChange={(value) =>
-                  act({ type: "setToggle", setting: "reduceTransparency", value })
-                }
-              />
-              <SwitchRow
-                label={gt`Show Borders`}
-                checked={settings?.showBorders}
-                disabled={disabled}
-                onChange={(value) => act({ type: "setToggle", setting: "showBorders", value })}
-              />
-              <SwitchRow
-                label="VoiceOver"
-                checked={settings?.voiceOver}
-                disabled={disabled}
-                onChange={(value) => act({ type: "setToggle", setting: "voiceOver", value })}
-              />
+              {supportsAxSettings ? (
+                <>
+                  <SwitchRow
+                    label={gt`Reduce Transparency`}
+                    checked={settings?.reduceTransparency}
+                    disabled={disabled}
+                    onChange={(value) =>
+                      act({ type: "setToggle", setting: "reduceTransparency", value })
+                    }
+                  />
+                  <SwitchRow
+                    label={gt`Show Borders`}
+                    checked={settings?.showBorders}
+                    disabled={disabled}
+                    onChange={(value) => act({ type: "setToggle", setting: "showBorders", value })}
+                  />
+                  <SwitchRow
+                    label="VoiceOver"
+                    checked={settings?.voiceOver}
+                    disabled={disabled}
+                    onChange={(value) => act({ type: "setToggle", setting: "voiceOver", value })}
+                  />
+                </>
+              ) : null}
             </>
           ) : (
             <SwitchRow
@@ -310,7 +324,7 @@ export function DeviceToolsPanel(props: {
         />
 
         <PermissionsSection
-          permissions={isIos ? IOS_PERMISSIONS : ANDROID_PERMISSIONS}
+          permissions={isIos ? iosPermissions : ANDROID_PERMISSIONS}
           canReset={isIos}
           defaultAppId={foregroundApp?.id ?? ""}
           disabled={disabled}

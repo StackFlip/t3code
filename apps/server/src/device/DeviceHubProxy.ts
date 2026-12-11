@@ -40,6 +40,7 @@ const ALLOWED_PATHS: ReadonlyArray<RegExp> = [
 // Paths that take methods besides GET; one missing from ALLOWED_PATHS takes no GET.
 const MUTABLE_PATHS: ReadonlyArray<RegExp> = [
   /^\/vendor\/serve-sim\/api\/screenshot$/,
+  /^\/vendor\/serve-sim\/helper\/[^/]+\/keyframe$/,
   // WebRTC signalling: opening and closing a view of the stream, so read scope.
   /^\/vendor\/serve-sim\/helper\/[^/]+\/webrtc\/(offer|close)$/,
   /^\/vendor\/serve-emu\/webrtc\/(offer|close)$/,

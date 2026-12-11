@@ -137,8 +137,31 @@ const RawAxNodeSchema: Schema.Codec<RawAxNode> = Schema.Struct({
   children: Schema.optionalKey(Schema.Array(Schema.suspend(() => RawAxNodeSchema))),
 });
 
+const A11ySnapshotNodeSchema = Schema.Struct({
+  role: Schema.optionalKey(Schema.String),
+  type: Schema.optionalKey(Schema.String),
+  label: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  title: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  value: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  identifier: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  ref_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  enabled: Schema.optionalKey(Schema.Boolean),
+  bounds_pt: Schema.optionalKey(RawAxFrameSchema),
+  bounds_px: Schema.optionalKey(RawAxFrameSchema),
+  frame: Schema.optionalKey(RawAxFrameSchema),
+});
+
+const A11ySnapshotSchema = Schema.Struct({
+  screen_width_px: Schema.Number,
+  screen_height_px: Schema.Number,
+  scale: Schema.optionalKey(Schema.Number),
+  nodes: Schema.Array(A11ySnapshotNodeSchema),
+});
+
 const decodeAxTreeJson = Schema.decodeEffect(
-  Schema.fromJsonString(Schema.Union([Schema.Array(RawAxNodeSchema), RawAxNodeSchema])),
+  Schema.fromJsonString(
+    Schema.Union([A11ySnapshotSchema, Schema.Array(RawAxNodeSchema), RawAxNodeSchema]),
+  ),
 );
 
 const isExecutableFile = (candidate: string): boolean => {
@@ -334,13 +357,54 @@ const normalizeAxNode = (node: RawAxNode): XsimAxNode => ({
   children: (node.children ?? []).map(normalizeAxNode),
 });
 
-/** Parses `xsim simctl ax <udid> --json` output into normalized accessibility nodes. */
+/** Parses `xsim simctl a11y snapshot <udid> --json` or legacy `ax` output into normalized nodes. */
 export const parseSimctlAxJson = Effect.fn("XsimRuntime.parseSimctlAxJson")(function* (
   stdout: string,
 ) {
   const trimmed = stdout.trim();
   if (!trimmed) return [] as ReadonlyArray<XsimAxNode>;
   const decoded = yield* decodeAxTreeJson(trimmed);
+  if (!Array.isArray(decoded) && "nodes" in decoded) {
+    const scale = decoded.scale && decoded.scale > 0 ? decoded.scale : 1;
+    const rootWidth = decoded.screen_width_px > 0 ? decoded.screen_width_px / scale : 0;
+    const rootHeight = decoded.screen_height_px > 0 ? decoded.screen_height_px / scale : 0;
+    const children: ReadonlyArray<XsimAxNode> = decoded.nodes.map((node) => {
+      const pt = node.bounds_pt ?? node.frame;
+      const frame = pt
+        ? {
+            x: pt.x ?? 0,
+            y: pt.y ?? 0,
+            width: pt.width ?? 0,
+            height: pt.height ?? 0,
+          }
+        : {
+            x: (node.bounds_px?.x ?? 0) / scale,
+            y: (node.bounds_px?.y ?? 0) / scale,
+            width: (node.bounds_px?.width ?? 0) / scale,
+            height: (node.bounds_px?.height ?? 0) / scale,
+          };
+      return {
+        type: node.role?.trim() || node.type?.trim() || "Unknown",
+        frame,
+        AXLabel: node.label ?? node.title ?? null,
+        AXUniqueId: node.identifier ?? node.ref_id ?? null,
+        AXValue: node.value ?? null,
+        enabled: node.enabled ?? true,
+        children: [],
+      };
+    });
+    return [
+      {
+        type: "Application",
+        frame: { x: 0, y: 0, width: rootWidth, height: rootHeight },
+        AXLabel: null,
+        AXUniqueId: null,
+        AXValue: null,
+        enabled: true,
+        children,
+      },
+    ];
+  }
   const roots = Array.isArray(decoded) ? decoded : [decoded];
   return roots.map(normalizeAxNode);
 });

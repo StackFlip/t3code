@@ -1233,6 +1233,7 @@ export const makeWithHosts = Effect.fn("DeviceService.makeWithHosts")(function* 
         deviceId: device.id,
         settings: read.settings,
         foregroundApp: read.foregroundApp,
+        ...(read.capabilities ? { capabilities: read.capabilities } : {}),
         readAt: DateTime.formatIso(yield* DateTime.now),
       };
     },

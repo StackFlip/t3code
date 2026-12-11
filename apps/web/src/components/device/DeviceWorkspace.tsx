@@ -8,7 +8,7 @@ import {
   captureDeviceScreenshot,
   DeviceScreenshotError,
 } from "@t3tools/client-runtime/device/screenshot";
-import { refreshDeviceHubAccess, useDeviceHubAccess } from "~/state/device";
+import { renewDeviceHubAccess, useDeviceHubAccess } from "~/state/device";
 import { DeviceControlsRail } from "./DeviceControlsRail";
 import { DeviceStreamView } from "./DeviceStreamView";
 import { DeviceToolsPanel } from "./DeviceToolsPanel";
@@ -44,38 +44,40 @@ export function DeviceWorkspace(props: {
     access,
     visible: props.visible && runsHostCommands,
   });
-  const saveScreenshot = () => {
+  const saveScreenshot = async () => {
     if (!access || capturing.current || !props.visible) return;
     capturing.current = true;
     setScreenshotPending(true);
     setScreenshotError(null);
-    return captureDeviceScreenshot(
-      { access, platform: props.device.platform, deviceId: props.device.id },
-      // Never aborted: see `capturing` above.
-      new AbortController().signal,
-    )
-      .then((image) => {
-        const url = URL.createObjectURL(image);
-        const link = document.createElement("a");
-        link.href = url;
-        link.download = `${props.device.name.replace(/[^a-z0-9-]/gi, "-")}-${Date.now()}.png`;
-        document.body.append(link);
-        link.click();
-        link.remove();
-        // The browser reads the blob after the click returns.
-        window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_LIFETIME_MS);
-      })
-      .catch((cause: unknown) => {
-        if (isDeviceScreenshotError(cause) && cause.status === 401)
-          refreshDeviceHubAccess(props.environmentId);
-        setScreenshotError(
-          thrownErrorMessage(cause, m) ?? gt`Screenshot capture failed. Try again.`,
+    const target = { access, platform: props.device.platform, deviceId: props.device.id };
+    try {
+      let image: Blob;
+      try {
+        image = await captureDeviceScreenshot(target, new AbortController().signal);
+      } catch (cause) {
+        if (!isDeviceScreenshotError(cause) || cause.status !== 401) throw cause;
+        const renewed = await renewDeviceHubAccess(props.environmentId, props.device.hostId);
+        if (!renewed) throw cause;
+        image = await captureDeviceScreenshot(
+          { ...target, access: renewed },
+          new AbortController().signal,
         );
-      })
-      .finally(() => {
-        capturing.current = false;
-        setScreenshotPending(false);
-      });
+      }
+      const url = URL.createObjectURL(image);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${props.device.name.replace(/[^a-z0-9-]/gi, "-")}-${Date.now()}.png`;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      // The browser reads the blob after the click returns.
+      window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_LIFETIME_MS);
+    } catch (cause: unknown) {
+      setScreenshotError(thrownErrorMessage(cause, m) ?? gt`Screenshot capture failed. Try again.`);
+    } finally {
+      capturing.current = false;
+      setScreenshotPending(false);
+    }
   };
   return (
     <>
