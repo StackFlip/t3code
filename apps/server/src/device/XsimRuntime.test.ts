@@ -100,9 +100,9 @@ describe("XsimRuntime", () => {
             ),
           ),
         );
-        assert.deepEqual(resolved, { command: managedXsim, prefixArgs: ["simctl"] });
+        assert.deepEqual(resolved, { command: xtoolboxBin, prefixArgs: ["simctl"] });
         assert.deepEqual(simctlInvocation(resolved!, ["boot", "U1"]), {
-          command: managedXsim,
+          command: xtoolboxBin,
           args: ["simctl", "boot", "U1"],
         });
       }),
@@ -124,18 +124,26 @@ describe("XsimRuntime", () => {
     ),
   );
 
-  it("resolves XSIM_STATE_DIR, XTOOLBOX_HOME fallback, and runtime formatting", () => {
+  it("resolves XSIM_STATE_DIR, XTOOLBOX_STATE_DIR, XTOOLBOX_HOME, XDG_STATE_HOME, and runtime formatting", () => {
     assert.equal(
       resolveXsimStateDir({ XSIM_STATE_DIR: "/var/lib/xsim" }, "/home/tester"),
       "/var/lib/xsim",
     );
     assert.equal(
+      resolveXsimStateDir({ XTOOLBOX_STATE_DIR: "/opt/state" }, "/home/tester"),
+      "/opt/state/xsim",
+    );
+    assert.equal(
       resolveXsimStateDir({ XTOOLBOX_HOME: "/opt/xtb" }, "/home/tester"),
-      "/opt/xtb/xsim/state",
+      "/opt/xtb/state/xsim",
+    );
+    assert.equal(
+      resolveXsimStateDir({ XDG_STATE_HOME: "/home/tester/.state" }, "/home/tester"),
+      "/home/tester/.state/xtoolbox/xsim",
     );
     assert.equal(
       resolveXsimStateDir({}, "/home/tester"),
-      "/home/tester/.local/share/xtoolbox/xsim/state",
+      "/home/tester/.local/state/xtoolbox/xsim",
     );
     assert.equal(formatRuntimeVersion("com.apple.CoreSimulator.SimRuntime.iOS-18-5"), "iOS 18.5");
   });

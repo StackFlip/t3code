@@ -190,7 +190,7 @@ const resolveViaXtoolbox = Effect.fn("XsimRuntime.resolveViaXtoolbox")(function*
     if (!result || result.timedOut || result.code !== 0) continue;
     const resolved = result.stdout.trim().split(/\r?\n/)[0]?.trim() ?? "";
     if (resolved && isExecutableFile(resolved)) {
-      return runnerForExecutable(resolved);
+      return { command: xtoolboxCommand, prefixArgs: ["simctl"] };
     }
   }
   return null;
@@ -231,7 +231,7 @@ export const simctlInvocation = (
   args: [...runner.prefixArgs, ...simctlArgs],
 });
 
-/** Resolves the xsim state root directory (`XSIM_STATE_DIR` -> `XTOOLBOX_HOME/xsim/state` -> default). */
+/** Resolves the xsim state root directory (`XSIM_STATE_DIR` -> `XTOOLBOX_STATE_DIR` -> `XTOOLBOX_HOME` -> `XDG_STATE_HOME` -> default). */
 export const resolveXsimStateDir = (
   env: Readonly<Record<string, string | undefined>>,
   homeDirectory: string,
@@ -239,9 +239,13 @@ export const resolveXsimStateDir = (
 ): string => {
   const explicit = env.XSIM_STATE_DIR?.trim();
   if (explicit) return explicit;
+  const toolboxStateDir = env.XTOOLBOX_STATE_DIR?.trim();
+  if (toolboxStateDir) return path.join(toolboxStateDir, "xsim");
   const toolboxHome = env.XTOOLBOX_HOME?.trim();
-  if (toolboxHome) return path.join(toolboxHome, "xsim", "state");
-  return path.join(homeDirectory, ".local", "share", "xtoolbox", "xsim", "state");
+  if (toolboxHome) return path.join(toolboxHome, "state", "xsim");
+  const xdgStateHome = env.XDG_STATE_HOME?.trim();
+  if (xdgStateHome) return path.join(xdgStateHome, "xtoolbox", "xsim");
+  return path.join(homeDirectory, ".local", "state", "xtoolbox", "xsim");
 };
 
 const isUnixSocket = (candidate: string): boolean => {
